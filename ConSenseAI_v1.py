@@ -145,13 +145,14 @@ def fact_check(tweet_text, tweet_id, context=None):
                         "name": "web_search"
                         }]
                 )
-                # Find the last text block in the content array
-                for block in reversed(response.content):
+                # Collect all valid text blocks
+                text_responses = []
+                for block in response.content:
                     if block.type == "text":
-                        verdict[model['name']] = block.text.strip()
-                        break
-                else:
-                    verdict[model['name']] = "No text response found."
+                        text_responses.append(block.text.strip())
+                # Join valid text blocks or use fallback
+                    if text_responses:
+                        verdict[model['name']] = " ".join(text_responses)
         
                 # Handle minimal or unhelpful responses
                 if verdict[model['name']] in [".", "", "No results"]:
