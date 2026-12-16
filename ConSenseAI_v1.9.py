@@ -3003,6 +3003,20 @@ def generate_auto_search_term(n=20, current_term=None, used_terms=None):
         return None
 
 
+def create_tweet_with_reconnect(**kwargs):
+    """post_client.create_tweet(), retried once after re-authenticating if the connection dropped.
+
+    X closes idle keep-alive connections between cycles, so the first post after a wait
+    often fails with RemoteDisconnected even though a fresh connection works fine.
+    """
+    try:
+        return post_client.create_tweet(**kwargs)
+    except (ConnectionError, OSError) as e:  # requests' ConnectionError is an OSError subclass
+        print(f"[Post] Connection error ({e}); re-authenticating and retrying once...")
+        time.sleep(2)
+        authenticate()
+        return post_client.create_tweet(**kwargs)
+
 def post_reflection_on_recent_bot_threads(n=10):
     """Read the last N threads where the bot posted, generate a reflective tweet about them, and post it.
 
@@ -3168,7 +3182,7 @@ def post_reflection_on_recent_bot_threads(n=10):
         if reflection and not args.dryrun:
             # Post as a standalone tweet (not a reply)
             try:
-                posted = post_client.create_tweet(text=reflection)
+                posted = create_tweet_with_reconnect(text=reflection)
                 created_id = None
                 if hasattr(posted, 'data') and isinstance(posted.data, dict) and 'id' in posted.data:
                     created_id = posted.data['id']
@@ -4098,6 +4112,7 @@ def get_tweet_context(tweet, includes=None, bot_username=None):
 
     # If not fully cached, build ancestor chain
     # If we have a partial cached chain, continue from where it left off
+    visited = set()
     if context['ancestor_chain'] and not chain_complete:
         print(f"[Context Cache] Continuing ancestor chain from cached root")
         ancestor_chain = context['ancestor_chain']
@@ -4114,7 +4129,6 @@ def get_tweet_context(tweet, includes=None, bot_username=None):
         print(f"[Context Cache] Incomplete cache for {conv_id} - building with API")
         ancestor_chain = []
         current_tweet = tweet
-        visited = set()
     
     quoted_from_api = []  # Collect any newly fetched quoted tweets
     # Special handling: if this mention is a retweet of another tweet, attempt to
