@@ -76,7 +76,7 @@ access_token_secret=your_access_token_secret
 
 ### Run the Bot
 ```bash
-python ConSenseAI_v1.7.py \
+python ConSenseAI_v1.9.py \
   --username your_bot_username \
   --delay 3 \
   --search_term "auto" \
@@ -117,7 +117,7 @@ python ConSenseAI_v1.7.py \
 - `--post_interval` - Post standalone reflection every N bot replies
 - `--follow_threshold` - Min interactions before auto-following user
 
-Run `python ConSenseAI_v1.7.py --help` for the complete list.
+Run `python ConSenseAI_v1.9.py --help` for the complete list.
 
 ---
 
@@ -134,7 +134,7 @@ Input Sources → Context Building → Multi-Model Analysis → Response Generat
 ```
 
 ### Key Files
-- `ConSenseAI_v1.7.py` - Main bot (7200+ lines)
+- `ConSenseAI_v1.9.py` - Main bot (7800+ lines)
 - `bot_tweets.json` - Bot's tweet history (max 1000)
 - `ancestor_chains.json` - Conversation hierarchies (max 500)
 - `cn_written_{username}.json` - Community Notes tracking
@@ -187,7 +187,7 @@ When `--search_term "auto"`:
 ### Debugging
 ```bash
 # Dry run mode (no posts)
-python ConSenseAI_v1.7.py --dryrun True --delay 1
+python ConSenseAI_v1.9.py --dryrun True --delay 1
 
 # Check logs
 tail -f output.log
@@ -200,7 +200,7 @@ cat ancestor_chains.json | jq .
 ### Testing Community Notes
 ```bash
 # Test mode (notes only visible to you)
-python ConSenseAI_v1.7.py --check_community_notes True --cn_test_mode True
+python ConSenseAI_v1.9.py --check_community_notes True --cn_test_mode True
 ```
 
 ### Code Structure

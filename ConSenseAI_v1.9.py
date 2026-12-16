@@ -220,6 +220,39 @@ def write_last_search_id(search_term: str, tweet_id):
         data['last_search_ids'][search_term] = str(tweet_id)
     _save_json_file(_get_auto_search_file(), data)
 
+import contextlib
+import tempfile
+
+@contextlib.contextmanager
+def _atomic_open(path):
+    """Drop-in replacement for open(path, 'w') that never leaves a half-written file.
+
+    Writes go to a temp file in the same directory, which is fsynced and then
+    atomically swapped in with os.replace() only if the block exits cleanly.
+    If the block raises (including timeouts via SIGALRM or KeyboardInterrupt),
+    the temp file is deleted and the original file is left untouched.
+    """
+    path = os.fspath(path)
+    directory = os.path.dirname(os.path.abspath(path))
+    fd, tmp_path = tempfile.mkstemp(dir=directory, prefix=os.path.basename(path) + '.', suffix='.tmp')
+    try:
+        # Preserve the existing file's permissions (mkstemp creates files as 0600)
+        try:
+            os.chmod(tmp_path, os.stat(path).st_mode & 0o777)
+        except FileNotFoundError:
+            os.chmod(tmp_path, 0o664)
+        with os.fdopen(fd, 'w') as f:
+            yield f
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
 def _load_json_file(path, default):
     try:
         if os.path.exists(path):
@@ -231,7 +264,7 @@ def _load_json_file(path, default):
 
 def _save_json_file(path, data):
     try:
-        with open(path, 'w') as f:
+        with _atomic_open(path) as f:
             json.dump(data, f, indent=2)
     except Exception as e:
         print(f"Error saving {path}: {e}")
@@ -502,7 +535,7 @@ def get_score_examples(username, num_high=3, num_low=3, offset=0):
         # Save updates if we fetched any missing post texts
         if needs_save:
             try:
-                with open(written_file, 'w') as f:
+                with _atomic_open(written_file) as f:
                     json.dump(written_notes, f, indent=2)
                 print(f"[Score Examples] Updated {written_file} with fetched post texts")
             except Exception as save_error:
@@ -1041,7 +1074,7 @@ def _increment_followed_daily_count():
     today_str = datetime.datetime.now().strftime('%Y-%m-%d')
     data[today_str] = data.get(today_str, 0) + 1
     try:
-        with open(FOLLOWED_USERS_REPLY_COUNT_FILE, 'w') as f:
+        with _atomic_open(FOLLOWED_USERS_REPLY_COUNT_FILE) as f:
             json.dump(data, f, indent=2)
     except IOError as e:
         print(f"[Followed] Error saving reply count: {e}")
@@ -1059,7 +1092,7 @@ def _get_rotation_state():
 def _save_rotation_state(state):
     """Save rotation state"""
     try:
-        with open(FOLLOWED_USERS_ROTATION_FILE, 'w') as f:
+        with _atomic_open(FOLLOWED_USERS_ROTATION_FILE) as f:
             json.dump(state, f, indent=2)
     except IOError as e:
         print(f"[Followed] Error saving rotation state: {e}")
@@ -1284,7 +1317,7 @@ def fetch_and_process_followed_users():
                         # Update last checked ID for this user
                         last_checked[str(user_id)] = str(t.id)
                         try:
-                            with open(FOLLOWED_USERS_LAST_CHECK_FILE, 'w') as f:
+                            with _atomic_open(FOLLOWED_USERS_LAST_CHECK_FILE) as f:
                                 json.dump(last_checked, f, indent=2)
                             print(f"[Followed] Successfully replied to user {user_id}, tweet {t.id}")
                         except IOError as e:
@@ -1296,7 +1329,7 @@ def fetch_and_process_followed_users():
                         print(f"[Followed] Reply forbidden for tweet {t.id} — advancing cursor to skip next cycle")
                         last_checked[str(user_id)] = str(t.id)
                         try:
-                            with open(FOLLOWED_USERS_LAST_CHECK_FILE, 'w') as f:
+                            with _atomic_open(FOLLOWED_USERS_LAST_CHECK_FILE) as f:
                                 json.dump(last_checked, f, indent=2)
                         except IOError as e:
                             print(f"[Followed] Error saving last checked file: {e}")
@@ -1465,7 +1498,7 @@ def save_ancestor_chain(conversation_id, chain, additional_context=None):
     
     # Only write if serialization test passed
     try:
-        with open(ANCESTOR_CHAIN_FILE, 'w') as f:
+        with _atomic_open(ANCESTOR_CHAIN_FILE) as f:
             json.dump(chains, f, indent=2)
     except Exception as e:
         print(f"Error saving ancestor chain cache: {e}")
@@ -1646,7 +1679,7 @@ def save_bot_tweet(tweet_id, full_content):
 
     tweets = {**normal_tweets, **cn_tweets, **metadata}
     try:
-        with open(TWEETS_FILE, 'w') as f:
+        with _atomic_open(TWEETS_FILE) as f:
             json.dump(tweets, f, indent=2)
             print(f"[Tweet Storage] Successfully saved tweet {tweet_id} (content length: {len(full_content)})")
     except IOError as e:
@@ -1797,7 +1830,7 @@ def save_followed_user(user_id):
         followed.append(user_id)
         tweets['_followed_users'] = followed
         try:
-            with open(TWEETS_FILE, 'w') as f:
+            with _atomic_open(TWEETS_FILE) as f:
                 json.dump(tweets, f, indent=2)
                 print(f"[Auto-Follow] Saved user {user_id} to followed list")
         except IOError as e:
@@ -1818,7 +1851,7 @@ def save_do_not_follow(user_id):
         dnf.append(uid)
         tweets['_do_not_follow'] = dnf
         try:
-            with open(TWEETS_FILE, 'w') as f:
+            with _atomic_open(TWEETS_FILE) as f:
                 json.dump(tweets, f, indent=2)
             print(f"[Auto-Follow] Added user {uid} to do-not-follow list")
         except IOError as e:
@@ -1872,7 +1905,7 @@ def sync_followed_users_from_api():
             tweets = load_bot_tweets()
             tweets['_followed_users'] = list(actual_following)
             try:
-                with open(TWEETS_FILE, 'w') as f:
+                with _atomic_open(TWEETS_FILE) as f:
                     json.dump(tweets, f, indent=2)
                 print(f"[Auto-Follow] Synced {len(actual_following)} followed users from X API")
             except IOError as e:
@@ -1951,7 +1984,7 @@ def sync_followed_users_from_api():
         tweets['_followed_users'] = list(actual_following)
         
         try:
-            with open(TWEETS_FILE, 'w') as f:
+            with _atomic_open(TWEETS_FILE) as f:
                 json.dump(tweets, f, indent=2)
             print(f"[Auto-Follow] Synced {len(actual_following)} followed users from twitterapi.io")
         except IOError as e:
@@ -2301,6 +2334,28 @@ def run_model(system_prompt, user_msg, model, verdict, max_tokens=250, context=N
         
         return verdict
 
+_llm_clients_cache = {"key_sig": None, "clients": None}
+
+def _get_llm_clients():
+    """Return (xai_lower, xai_higher, openai, anthropic) clients, built once and reused.
+
+    Reusing clients keeps HTTP/gRPC connections alive between fact-checks. The cache is
+    keyed on the API key values, so clients are rebuilt automatically if keys are reloaded.
+    """
+    key_sig = (keys.get('XAI_API_KEY'), keys.get('CHATGPT_API_KEY'), keys.get('ANTHROPIC_API_KEY'))
+    if _llm_clients_cache["clients"] is None or _llm_clients_cache["key_sig"] != key_sig:
+        # Separate xAI clients per model with sticky x-grok-conv-id metadata so repeated
+        # calls to the same model route to the same server, maximizing cache hit rate
+        # (per xAI prompt caching docs: "Maximizing Cache Hits" -> gRPC API section).
+        _llm_clients_cache["clients"] = (
+            xai_sdk.Client(api_key=key_sig[0], metadata=(("x-grok-conv-id", "consenseai-grok-lower"),)),
+            xai_sdk.Client(api_key=key_sig[0], metadata=(("x-grok-conv-id", "consenseai-grok-higher"),)),
+            openai.OpenAI(api_key=key_sig[1], base_url="https://api.openai.com/v1"),
+            anthropic.Anthropic(api_key=key_sig[2]),
+        )
+        _llm_clients_cache["key_sig"] = key_sig
+    return _llm_clients_cache["clients"]
+
 def fact_check(tweet_text, tweet_id, context=None, generate_only=False, verbose=True, enable_extended_thinking=False):
     # Construct context string
     def get_full_text(t):
@@ -2356,14 +2411,8 @@ def fact_check(tweet_text, tweet_id, context=None, generate_only=False, verbose=
     user_msg = f"Context:\n {context_str}\n{media_str}{urls_str}\nTweet: {full_mention_text}\n{instructions}\n"
     #print(user_msg)
 
-    # Initialize clients
-    # Separate xAI clients per model with sticky x-grok-conv-id metadata so repeated
-    # calls to the same model route to the same server, maximizing cache hit rate
-    # (per xAI prompt caching docs: "Maximizing Cache Hits" -> gRPC API section).
-    xai_client_lower = xai_sdk.Client(api_key=keys.get('XAI_API_KEY'), metadata=(("x-grok-conv-id", "consenseai-grok-lower"),))
-    xai_client_higher = xai_sdk.Client(api_key=keys.get('XAI_API_KEY'), metadata=(("x-grok-conv-id", "consenseai-grok-higher"),))
-    openai_client = openai.OpenAI(api_key=keys.get('CHATGPT_API_KEY'), base_url="https://api.openai.com/v1")
-    anthropic_client = anthropic.Anthropic(api_key=keys.get('ANTHROPIC_API_KEY'))
+    # Reuse clients across calls (see _get_llm_clients)
+    xai_client_lower, xai_client_higher, openai_client, anthropic_client = _get_llm_clients()
 
     # Models and their clients - Updated to include vision model
     models = [
@@ -3136,7 +3185,7 @@ def post_reflection_on_recent_bot_threads(n=10):
                         reflection_ids.append(str(created_id))
                         # Keep only the last 20 reflection IDs
                         bot_tweets['_reflection_ids'] = reflection_ids[-20:]
-                        with open(TWEETS_FILE, 'w') as f:
+                        with _atomic_open(TWEETS_FILE) as f:
                             json.dump(bot_tweets, f, indent=2)
                         print(f"[Reflection] Posted reflection tweet {created_id} and updated baseline")
                     except Exception as e:
@@ -3209,7 +3258,7 @@ def append_reply_to_ancestor_chain(conversation_id, reply_id, reply_text, bot_us
 
     # Moved: Always save after modification
     try:
-        with open(ANCESTOR_CHAIN_FILE, 'w') as f:
+        with _atomic_open(ANCESTOR_CHAIN_FILE) as f:
             json.dump(chains, f, indent=2)
     except Exception as e:
         print(f"[Ancestor Cache] Error writing {ANCESTOR_CHAIN_FILE}: {e}")
@@ -3435,7 +3484,7 @@ def authenticate():
     if not updated_secret:
         lines.append(f"access_token_secret={access_token_secret}\n")
     
-    with open('keys.txt', 'w') as f:
+    with _atomic_open('keys.txt') as f:
         f.writelines(lines)
     
     print("✓ keys.txt updated!")
@@ -3466,7 +3515,7 @@ def write_last_tweet_id(tweet_id):
     Write the given tweet ID to the file.
     """
     try:
-        with open(LAST_TWEET_FILE, 'w') as f:
+        with _atomic_open(LAST_TWEET_FILE) as f:
             f.write(str(tweet_id))
             print(f'Last tweet id - {tweet_id} - written to file.')
     except:
@@ -5528,7 +5577,7 @@ def fetch_and_process_community_notes(user_id=None, max_results=5, test_mode=Tru
                             updated_count += 1
                     
                     if updated_count > 0:
-                        with open(COMMUNITY_NOTES_WRITTEN_FILE, 'w') as f:
+                        with _atomic_open(COMMUNITY_NOTES_WRITTEN_FILE) as f:
                             json.dump(written_notes, f, indent=2)
                         log_to_file(f"REFRESHED: Updated ratings for {updated_count} notes")
                         print(f"[Community Notes] Refreshed ratings for {updated_count} notes")
@@ -6369,7 +6418,7 @@ def fetch_and_process_community_notes(user_id=None, max_results=5, test_mode=Tru
                                     "post_text": post_text
                                 }
                                 try:
-                                    with open(COMMUNITY_NOTES_WRITTEN_FILE, 'w') as f:
+                                    with _atomic_open(COMMUNITY_NOTES_WRITTEN_FILE) as f:
                                         json.dump(written_notes, f, indent=2)
                                     log_to_file(f"Marked post {post_id} as 'not_needed' to skip future evaluations")
                                 except Exception as save_error:
@@ -6766,7 +6815,7 @@ def fetch_and_process_community_notes(user_id=None, max_results=5, test_mode=Tru
                                                 "post_text": post_text
                                             }
                                             try:
-                                                with open(COMMUNITY_NOTES_WRITTEN_FILE, 'w') as f:
+                                                with _atomic_open(COMMUNITY_NOTES_WRITTEN_FILE) as f:
                                                     json.dump(written_notes, f, indent=2)
                                                 log_to_file(f"Marked post {post_id} as 'not_needed' to skip future evaluations")
                                             except Exception as save_error:
@@ -7031,7 +7080,7 @@ def fetch_and_process_community_notes(user_id=None, max_results=5, test_mode=Tru
                 
                 # Save after each successful submission for real-time tracking
                 try:
-                    with open(COMMUNITY_NOTES_WRITTEN_FILE, 'w') as f:
+                    with _atomic_open(COMMUNITY_NOTES_WRITTEN_FILE) as f:
                         json.dump(written_notes, f, indent=2)
                     print(f"[Community Notes] Updated tracking file: {len(written_notes)} total processed posts")
                     log_to_file(f"TRACKING: Updated {COMMUNITY_NOTES_WRITTEN_FILE} with {len(written_notes)} entries")
@@ -7152,7 +7201,7 @@ def fetch_and_process_community_notes(user_id=None, max_results=5, test_mode=Tru
                             
                             if updated_count > 0:
                                 try:
-                                    with open(COMMUNITY_NOTES_WRITTEN_FILE, 'w') as f:
+                                    with _atomic_open(COMMUNITY_NOTES_WRITTEN_FILE) as f:
                                         json.dump(written_notes, f, indent=2)
                                     log_to_file(f"\nUPDATED LOCAL DATA: Saved Twitter-assigned rating status for {updated_count} notes")
                                     print(f"[Community Notes] Updated {updated_count} notes with Twitter-assigned rating status")
@@ -7205,7 +7254,7 @@ def fetch_and_process_community_notes(user_id=None, max_results=5, test_mode=Tru
             log_to_file(traceback.format_exc())
     
     try:
-        with open(COMMUNITY_NOTES_WRITTEN_FILE, 'w') as f:
+        with _atomic_open(COMMUNITY_NOTES_WRITTEN_FILE) as f:
             json.dump(written_notes, f, indent=2)
         print(f"[Community Notes] Saved record of {len(written_notes)} processed posts")
     except Exception as e:
@@ -7213,7 +7262,7 @@ def fetch_and_process_community_notes(user_id=None, max_results=5, test_mode=Tru
     
     # Update last check timestamp
     try:
-        with open(COMMUNITY_NOTES_LAST_CHECK_FILE, 'w') as f:
+        with _atomic_open(COMMUNITY_NOTES_LAST_CHECK_FILE) as f:
             f.write(datetime.datetime.now().isoformat())
     except Exception as e:
         print(f"[Community Notes] Error saving last check file: {e}")
@@ -7572,22 +7621,22 @@ def main():
         # Initialize search safety stores
         try:
             if not os.path.exists(SENT_HASHES_FILE):
-                with open(SENT_HASHES_FILE, 'w') as f:
+                with _atomic_open(SENT_HASHES_FILE) as f:
                     json.dump({}, f)
             if not os.path.exists(SEARCH_REPLY_COUNT_FILE):
-                with open(SEARCH_REPLY_COUNT_FILE, 'w') as f:
+                with _atomic_open(SEARCH_REPLY_COUNT_FILE) as f:
                     json.dump({}, f)
             if not os.path.exists(APPROVAL_QUEUE_FILE):
-                with open(APPROVAL_QUEUE_FILE, 'w') as f:
+                with _atomic_open(APPROVAL_QUEUE_FILE) as f:
                     json.dump([], f)
             if not os.path.exists(FOLLOWED_USERS_LAST_CHECK_FILE):
-                with open(FOLLOWED_USERS_LAST_CHECK_FILE, 'w') as f:
+                with _atomic_open(FOLLOWED_USERS_LAST_CHECK_FILE) as f:
                     json.dump({}, f)
             if not os.path.exists(FOLLOWED_USERS_REPLY_COUNT_FILE):
-                with open(FOLLOWED_USERS_REPLY_COUNT_FILE, 'w') as f:
+                with _atomic_open(FOLLOWED_USERS_REPLY_COUNT_FILE) as f:
                     json.dump({}, f)
             if not os.path.exists(FOLLOWED_USERS_ROTATION_FILE):
-                with open(FOLLOWED_USERS_ROTATION_FILE, 'w') as f:
+                with _atomic_open(FOLLOWED_USERS_ROTATION_FILE) as f:
                     json.dump({"last_index": 0, "last_checked": datetime.datetime.now().isoformat()}, f)
         except Exception as e:
             print(f"[SearchInit] Warning initializing search state files: {e}")
