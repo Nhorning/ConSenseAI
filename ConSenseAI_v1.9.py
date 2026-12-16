@@ -2124,6 +2124,34 @@ from datetime import datetime
 import timeout_decorator
 import random
 
+_OPENAI_CITATION_IN_PARENS = re.compile(r'\s*\(\s*\[[^\]]*\]\((https?://[^)\s]+)\)\s*\)')
+_OPENAI_MARKDOWN_LINK = re.compile(r'\[[^\]]*\]\((https?://[^)\s]+)\)')
+
+def _clean_openai_citations(text):
+    """Turn the Responses API's markdown citations into plain URLs for posting on X.
+
+    Web search answers end sentences with "([apnews.com](https://...?utm_source=openai))".
+    X doesn't render markdown and the bot's prompts forbid it, so each citation becomes the
+    bare URL (tracking parameter removed), and a URL already in the text isn't repeated.
+    """
+    def clean_url(url):
+        url = re.sub(r'([?&])utm_source=openai(&|$)', lambda m: m.group(1) if m.group(2) else '', url)
+        return url.rstrip('?&')
+
+    seen = set()
+    def replace(match):
+        url = clean_url(match.group(1))
+        if url in seen:
+            return ''
+        seen.add(url)
+        return ' ' + url
+
+    text = _OPENAI_CITATION_IN_PARENS.sub(replace, text)
+    text = _OPENAI_MARKDOWN_LINK.sub(lambda m: replace(m).strip(), text)
+    text = re.sub(r'[ \t]+([.,;:])', r'\1', text)
+    return re.sub(r'[ \t]{2,}', ' ', text).strip()
+
+
 def run_model(system_prompt, user_msg, model, verdict, max_tokens=250, context=None, verbose=True, enable_extended_thinking=False):
         try: 
             print(f"Running Model: {model['name']}")
@@ -2180,42 +2208,34 @@ def run_model(system_prompt, user_msg, model, verdict, max_tokens=250, context=N
             #    verdict[model['name']] = response.choices[0].message.content.strip()
             elif model['api'] == "openai":
                 # OpenAI vision model - send text + images in single message
-                messages = [system_prompt]
-                
-                # Build user message content with both text and images
+                # Responses API with OpenAI's hosted web search, so GPT can verify current
+                # events like Grok and Claude do. (Chat Completions has no search for these
+                # models; GPT lost search when gpt-4o-search-preview was replaced in Aug 2025.)
+                content = [{"type": "input_text", "text": user_msg}]
                 if context and context.get('media'):
-                    image_messages = []
-                    for m in context['media']:
-                        if m.get('type') == 'photo' and m.get('url'):
-                            image_messages.append({
-                                "type": "image_url",
-                                "image_url": {
-                                    "url": m['url'],
-                                    "detail": "auto"  # auto, low, or high resolution
-                                }
-                            })
-                    if image_messages:
-                        print(f"Appending Images:\n{image_messages}")
-                        # Combine text and images in single user message
-                        messages.append({
-                            "role": "user",
-                            "content": [
-                                {"type": "text", "text": user_msg},
-                                *image_messages
-                            ]
-                        })
-                    else:
-                        # No images, just text
-                        messages.append({"role": "user", "content": user_msg})
-                else:
-                    # No context or no media, just text
-                    messages.append({"role": "user", "content": user_msg})
-                response = model['client'].chat.completions.create(
-                    model=model['name'],
-                    messages=messages,
-                    #max_tokens=max_tokens,
-                )
-                verdict[model['name']] = response.choices[0].message.content.strip()
+                    images = [{"type": "input_image", "image_url": m['url'], "detail": "auto"}
+                              for m in context['media'] if m.get('type') == 'photo' and m.get('url')]
+                    if images:
+                        print(f"Appending Images:\n{images}")
+                        content.extend(images)
+                request = {
+                    "model": model['name'],
+                    "instructions": system_prompt['content'],
+                    "input": [{"role": "user", "content": content}],
+                    "tools": [{"type": "web_search"}],
+                }
+                try:
+                    response = model['client'].responses.create(**request)
+                except openai.BadRequestError as e:
+                    if 'web_search' not in str(e) and 'tool' not in str(e).lower():
+                        raise
+                    # Answer without search rather than drop GPT from the panel
+                    print(f"[OpenAI] Web search rejected for {model['name']} ({e}); retrying without search")
+                    request.pop("tools")
+                    response = model['client'].responses.create(**request)
+                searches = sum(1 for item in response.output if getattr(item, 'type', '') == 'web_search_call')
+                print(f"{model['name']} tool usage: {searches} web searches")
+                verdict[model['name']] = _clean_openai_citations(response.output_text)
             elif model['api'] == "anthropic":
                 # Anthropic SDK call
                 messages=[
