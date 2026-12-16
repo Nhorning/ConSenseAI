@@ -2271,10 +2271,16 @@ def run_model(system_prompt, user_msg, model, verdict, max_tokens=250, context=N
                             "budget_tokens": thinking_budget
                         }
                     }
-                    # Newer models (sonnet-5, fable-5) use adaptive thinking which is always on;
+                    # Newer models (sonnet-5.5, fable-5) use adaptive thinking which is always on;
                     # they do not support thinking.type "enabled" — no config needed for them.
                 
-                response = model['client'].messages.create(
+                if not thinking_config:
+                    # Models with adaptive thinking (Sonnet 5.5 etc.) spend max_tokens on thinking
+                    # too. A 500-token cap left Sonnet 5 without room to answer: it returned no
+                    # text or a cut-off reply in about half of its combining calls. Reply length
+                    # is set by the prompt; this is only a ceiling and is billed only as used.
+                    adjusted_max_tokens = max(adjusted_max_tokens, 16000)
+                request = dict(
                     model=model['name'],
                     system=[{
                         "type": "text",
@@ -2289,6 +2295,18 @@ def run_model(system_prompt, user_msg, model, verdict, max_tokens=250, context=N
                         }],
                     **thinking_config
                 )
+                if model['name'] == 'claude-sonnet-5-5':
+                    # If a safety classifier declines, Anthropic re-runs the request on a fallback
+                    # model inside the same call instead of returning nothing.
+                    response = model['client'].beta.messages.create(
+                        betas=["server-side-fallback-2026-07-01"],
+                        extra_body={"fallbacks": "default"},
+                        **request,
+                    )
+                else:
+                    response = model['client'].messages.create(**request)
+                if any(getattr(block, 'type', '') == 'fallback' for block in response.content):
+                    print(f"[Claude] {model['name']} declined; answered by fallback model {getattr(response, 'model', '?')}")
                 
                 if verbose and hasattr(response, 'usage'):
                     cache_created = getattr(response.usage, 'cache_creation_input_tokens', 0) or 0
@@ -2333,11 +2351,16 @@ def run_model(system_prompt, user_msg, model, verdict, max_tokens=250, context=N
                         else:
                             # Add space before normal text
                             combined += ' ' + text
-                    verdict[model['name']] = combined
+                    # Citation splits leave doubled spaces and spaces before punctuation
+                    combined = re.sub(r' +([,.;:!?])', r'\1', re.sub(r'[ \t]{2,}', ' ', combined))
+                    verdict[model['name']] = combined.strip()
         
-                # Handle minimal, unhelpful, or missing (thinking-only, no text block) responses
-                if model['name'] not in verdict or verdict[model['name']] in [".", "", "No results"]:
-                    verdict[model['name']] = "Search yielded no useful results. Unable to verify."
+                # A missing (thinking-only), empty, or refused answer is an error, not an answer:
+                # the old placeholder text didn't start with "Error:", so it was posted as a reply.
+                stop_reason = getattr(response, 'stop_reason', None)
+                if (not text_responses or verdict.get(model['name']) in [".", "", "No results"]
+                        or stop_reason == 'refusal'):
+                    verdict[model['name']] = f"Error: {model['name']} returned no answer (stop_reason={stop_reason})."
                 if hasattr(response, 'usage') and response.usage is not None:
                     if hasattr(response.usage, 'server_tool_use') and response.usage.server_tool_use is not None:
                         print(f"{model['name']} tokens used: input={response.usage.input_tokens}, output={response.usage.output_tokens}, Web Search Requests: {response.usage.server_tool_use.web_search_requests}")
@@ -2441,9 +2464,9 @@ def fact_check(tweet_text, tweet_id, context=None, generate_only=False, verbose=
         {"name": "gpt-5.6-luna", "client": openai_client, "api": "openai"},
         {"name": "claude-haiku-4-5", "client": anthropic_client, "api": "anthropic"},
         #higher tier (index 3-5)
-        {"name": "grok-4.5", "client": xai_client_higher, "api": "xai"},
+        {"name": "grok-4.7", "client": xai_client_higher, "api": "xai"},
         {"name": "gpt-5.6-sol", "client": openai_client, "api": "openai"},
-        {"name": "claude-sonnet-5", "client": anthropic_client, "api": "anthropic"}
+        {"name": "claude-sonnet-5-5", "client": anthropic_client, "api": "anthropic"}
     ]
     
     # Use SystemRandom for cryptographically strong randomness
