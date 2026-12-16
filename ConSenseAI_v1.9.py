@@ -4980,6 +4980,457 @@ def tweet_community_notes_summary(notes_written, posts_not_needing_notes, posts_
         import traceback
         print(f"[Community Notes] Traceback: {traceback.format_exc()}")
 
+# ---------------------------------------------------------------------------
+# Community Notes link repair
+#
+# Notes must only cite pages the bot can actually read. When a cited page is
+# blocked (bot protection, paywall), missing (404, dead domain, placeholder URL)
+# or unreadable, find a readable page that supports the same claim, confirm the
+# page really supports it, and swap only the URL so the note's wording is kept.
+# ---------------------------------------------------------------------------
+from html.parser import HTMLParser
+from urllib.parse import urlparse
+import socket
+
+CN_BLOCKED_DOMAINS_FILE = f'cn_blocked_domains_{username}.json'
+CN_LINK_REPLACEMENT_ATTEMPTS = 2     # search attempts per unreadable link
+CN_BLOCKED_DOMAIN_MIN_COUNT = 2      # blocks seen before a site is avoided
+CN_MIN_READABLE_CHARS = 300          # less visible text than this = not readable
+
+# Seeded from a Dec 2026 re-check of sites cited in notes that failed validation:
+# each still returned 401/402/403 to the link checker's user agent below.
+_CN_BLOCKED_DOMAIN_SEED = [
+    'reuters.com', 'apnews.com', 'nytimes.com', 'washingtonpost.com', 'wsj.com',
+    'bloomberg.com', 'congress.gov', 'usatoday.com', 'politico.com', 'britannica.com',
+    'forbes.com', 'thehill.com', 'timesofisrael.com', 'people.com', 'nysenate.gov',
+    'merriam-webster.com', 'help.x.com',
+]
+
+# Outlet names a note may use in its wording. If the note names the outlet of a
+# link we would swap, a URL-only swap would misattribute the claim, so that link
+# is left for the model to rewrite instead.
+_CN_OUTLET_NAMES = {
+    'apnews.com': ['Associated Press', r'\bAP\b'],
+    'reuters.com': ['Reuters'],
+    'nytimes.com': ['New York Times', r'\bNYT\b'],
+    'washingtonpost.com': ['Washington Post', r'\bWaPo\b'],
+    'wsj.com': ['Wall Street Journal', r'\bWSJ\b'],
+    'cdc.gov': [r'\bCDC\b', 'Centers for Disease Control'],
+    'congress.gov': ['Congress.gov'],
+    'census.gov': ['Census Bureau'],
+    'bbc.com': [r'\bBBC\b'],
+    'bbc.co.uk': [r'\bBBC\b'],
+    'usatoday.com': ['USA Today'],
+    'theguardian.com': ['Guardian'],
+}
+
+# An honest, generic link-checker user agent. Bot protection on many sites (NPR,
+# BLS, CDC, Census, Wikipedia, the Guardian) blocks a fake desktop-Chrome user
+# agent sent from a script, but allows a client that identifies as a link checker.
+_CN_BROWSER_HEADERS = {
+    'User-Agent': 'Mozilla/5.0 (compatible; LinkChecker/1.0)',
+    'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+    'Accept-Language': 'en-US,en;q=0.5',
+}
+_CN_CHALLENGE_MARKERS = (
+    'just a moment...', 'cf-chl', 'challenge-platform', 'captcha', 'datadome',
+    'are you a robot', 'verify you are human', 'access denied',
+    'enable javascript and cookies', 'attention required', 'request unsuccessful',
+)
+_CN_PLACEHOLDER_URL = re.compile(r'[=/](?:1234567\d*|0{6,}|x{4,}|placeholder)(?=[/?&#]|$)|://(?:www\.)?example\.(?:com|org)', re.I)
+_CN_URL_IN_TEXT = re.compile(r'https?://[^\s<>"]+')
+_CN_TRAILING_PUNCT = ".,;:!?)]}\"'"
+
+
+class _VisibleTextParser(HTMLParser):
+    """Collect a page's visible text and title using only the standard library."""
+    _SKIP = ('script', 'style', 'noscript', 'svg', 'template', 'head')
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.parts, self.title = [], ''
+        self._skip_depth, self._in_title = 0, False
+
+    def handle_starttag(self, tag, attrs):
+        if tag == 'title':
+            self._in_title = True
+        elif tag in self._SKIP:
+            self._skip_depth += 1
+
+    def handle_endtag(self, tag):
+        if tag == 'title':
+            self._in_title = False
+        elif tag in self._SKIP and self._skip_depth:
+            self._skip_depth -= 1
+
+    def handle_data(self, data):
+        if self._in_title:
+            self.title += data
+        elif not self._skip_depth:
+            data = data.strip()
+            if data:
+                self.parts.append(data)
+
+
+def _html_to_text(html_text):
+    parser = _VisibleTextParser()
+    try:
+        parser.feed(html_text)
+        parser.close()
+    except Exception:
+        pass
+    return ' '.join(parser.parts), parser.title.strip()
+
+
+def _domain_of(url):
+    host = (urlparse(url).hostname or '').lower()
+    return host[4:] if host.startswith('www.') else host
+
+
+def _network_is_up():
+    """Tell a dead domain apart from this machine having no DNS/network at all."""
+    try:
+        socket.gethostbyname('www.google.com')
+        return True
+    except OSError:
+        return False
+
+
+def _classify_link_once(url):
+    """One fetch of url. Returns (status, detail, text) with status in
+    readable / blocked / missing / temporary. text is None for PDFs."""
+    try:
+        response = requests.get(url, timeout=15, allow_redirects=True, headers=_CN_BROWSER_HEADERS, stream=True)
+    except requests.exceptions.Timeout:
+        return 'temporary', 'timed out', ''
+    except requests.exceptions.ConnectionError as e:
+        message = str(e)
+        if any(s in message for s in ('NameResolution', 'Name or service not known', 'getaddrinfo failed', 'nodename nor servname')):
+            if _network_is_up():
+                return 'missing', 'domain does not exist', ''
+            return 'temporary', 'no network connection', ''
+        return 'temporary', f'connection error ({type(e).__name__})', ''
+    except requests.RequestException as e:
+        return 'missing', f'invalid URL ({type(e).__name__})', ''
+
+    try:
+        code = response.status_code
+        content_type = response.headers.get('content-type', '').lower()
+        body = b''
+        if code == 200:
+            for chunk in response.iter_content(65536):
+                body += chunk
+                if len(body) > 3_000_000:
+                    break
+        encoding = response.encoding or 'utf-8'
+    except requests.RequestException as e:
+        return 'temporary', f'download failed ({type(e).__name__})', ''
+    finally:
+        response.close()
+
+    if code in (404, 410):
+        return 'missing', f'HTTP {code}, page not found', ''
+    if code in (202, 401, 402, 403, 407, 429, 451, 999):
+        return 'blocked', f'HTTP {code}, bot protection or paywall', ''
+    if code >= 500:
+        return 'temporary', f'HTTP {code}, server error', ''
+    if code != 200:
+        return 'missing', f'HTTP {code}', ''
+
+    if 'pdf' in content_type or body[:5] == b'%PDF-':
+        return 'readable', 'PDF document', None
+
+    page = body.decode(encoding, errors='replace')
+    if 'html' in content_type or '<html' in page[:2000].lower():
+        visible, title = _html_to_text(page)
+    else:
+        visible, title = page, ''
+    head = (title + ' ' + visible[:3000]).lower()
+    if len(visible) < 5000 and any(marker in head for marker in _CN_CHALLENGE_MARKERS):
+        return 'blocked', 'bot-check page instead of content', ''
+    if len(visible) < CN_MIN_READABLE_CHARS:
+        return 'blocked', f'almost no readable text ({len(visible)} chars)', ''
+    return 'readable', f'{len(visible)} chars of text', visible
+
+
+def check_link_readable(url):
+    """Classify a cited URL. Temporary failures are retried once and then count as blocked."""
+    url = url.rstrip(_CN_TRAILING_PUNCT)
+    if not url.startswith(('http://', 'https://')):
+        url = 'https://' + url
+    if _CN_PLACEHOLDER_URL.search(url):
+        return {'url': url, 'status': 'missing', 'detail': 'placeholder URL, not a real page', 'text': ''}
+    status, detail, text = _classify_link_once(url)
+    if status == 'temporary':
+        time.sleep(3)
+        status, detail, text = _classify_link_once(url)
+        if status == 'temporary':
+            status, detail = 'blocked', f'{detail} (twice)'
+    return {'url': url, 'status': status, 'detail': detail, 'text': text}
+
+
+def load_blocked_domains():
+    data = _load_json_file(CN_BLOCKED_DOMAINS_FILE, None)
+    if not isinstance(data, dict):
+        data = {d: {'count': CN_BLOCKED_DOMAIN_MIN_COUNT, 'last': 'seed'} for d in _CN_BLOCKED_DOMAIN_SEED}
+        _save_json_file(CN_BLOCKED_DOMAINS_FILE, data)
+    return data
+
+
+def _matching_blocked_entry(domain, data):
+    for known in data:
+        if domain == known or domain.endswith('.' + known):
+            return known
+    return None
+
+
+def is_known_blocked_domain(domain, data=None):
+    data = data if data is not None else load_blocked_domains()
+    known = _matching_blocked_entry(domain, data)
+    return bool(known) and data[known].get('count', 0) >= CN_BLOCKED_DOMAIN_MIN_COUNT
+
+
+def record_link_result(url, status):
+    """Learn which sites block the checker; forget a site once one of its pages reads fine."""
+    if status not in ('blocked', 'readable'):
+        return
+    domain = _domain_of(url)
+    if not domain:
+        return
+    data = load_blocked_domains()
+    if status == 'blocked':
+        entry = data.setdefault(domain, {'count': 0})
+        entry['count'] = entry.get('count', 0) + 1
+        entry['last'] = datetime.datetime.now().isoformat(timespec='seconds')
+    else:
+        known = _matching_blocked_entry(domain, data)
+        if known is None:
+            return
+        del data[known]
+    _save_json_file(CN_BLOCKED_DOMAINS_FILE, data)
+
+
+def blocked_domains_hint(limit=25):
+    """Comma-separated list of sites to avoid citing, most-blocked first."""
+    data = load_blocked_domains()
+    avoid = [d for d, v in data.items() if v.get('count', 0) >= CN_BLOCKED_DOMAIN_MIN_COUNT]
+    avoid.sort(key=lambda d: -data[d].get('count', 0))
+    return ', '.join(avoid[:limit])
+
+
+def _note_names_outlet(note_text, url):
+    """True if the note's wording names the outlet behind url (e.g. 'Reuters reports...')."""
+    domain = _domain_of(url)
+    text = _CN_URL_IN_TEXT.sub(' ', note_text)
+    for known, names in _CN_OUTLET_NAMES.items():
+        if domain == known or domain.endswith('.' + known):
+            for name in names:
+                if name.startswith(r'\b'):
+                    if re.search(name, text):
+                        return True
+                elif name.lower() in text.lower():
+                    return True
+    return False
+
+
+def _relevant_excerpt(page_text, claim, max_chars=12000):
+    """The page's passages that share the most words with the claim, in page order."""
+    if len(page_text) <= max_chars:
+        return page_text
+    words = {w for w in re.findall(r'[a-z0-9]{4,}', claim.lower())}
+    chunks = [page_text[i:i + 1000] for i in range(0, len(page_text), 1000)]
+    scored = sorted(range(len(chunks)), key=lambda i: -sum(w in chunks[i].lower() for w in words))
+    keep = sorted(scored[:max_chars // 1000])
+    return '\n...\n'.join(chunks[i] for i in keep)
+
+
+def _search_for_sources(note_text, bad_url, reason, rejected, api, log_to_file):
+    """Ask a web-search-capable model for other pages supporting the same claim.
+    Returns (claim, [candidate urls])."""
+    avoid = blocked_domains_hint(40)
+    rejected_text = ''
+    if rejected:
+        rejected_text = '\nAlready tried and rejected (do not suggest these again):\n' + '\n'.join(
+            f'- {u}: {why}' for u, why in rejected.items())
+    prompt = (
+        'A Community Note cites a source that our system cannot read, so it must be replaced '
+        'with a different source that supports the same claim.\n\n'
+        f'Note text:\n"""\n{note_text}\n"""\n\n'
+        f'Citation to replace: {bad_url}\nWhy it cannot be used: {reason}\n\n'
+        '1. Identify the specific claim in the note that this citation supports.\n'
+        '2. Use web search to find up to 3 other direct article, report, or data pages that state this claim. '
+        'Prefer primary sources (official data, court records, agency releases).\n'
+        f'3. Do not use these sites, which block automated readers: {avoid}.\n'
+        '4. Do not suggest search pages, homepages, PDFs, or the same page at another address.\n'
+        f'{rejected_text}\n\n'
+        'Reply in exactly this format and nothing else:\n'
+        'CLAIM: <the claim, one sentence>\nURL: <candidate 1>\nURL: <candidate 2>\nURL: <candidate 3>'
+    )
+    xai_lower, _, _, anthropic_client = _get_llm_clients()
+    if api == 'anthropic':
+        response = anthropic_client.messages.create(
+            model='claude-haiku-4-5',
+            max_tokens=1024,
+            tools=[{'type': 'web_search_20250305', 'name': 'web_search', 'max_uses': 3}],
+            messages=[{'role': 'user', 'content': prompt}],
+        )
+        reply = '\n'.join(b.text for b in response.content if getattr(b, 'type', '') == 'text')
+        model_name = 'claude-haiku-4-5'
+    else:
+        chat = xai_lower.chat.create(model='grok-4.3', tools=[web_search()], reasoning_effort='low')
+        chat.append(user(prompt))
+        reply = chat.sample().content
+        model_name = 'grok-4.3'
+
+    claim_match = re.search(r'CLAIM:\s*(.+)', reply)
+    claim = claim_match.group(1).strip() if claim_match else _CN_URL_IN_TEXT.sub('', note_text).strip()
+    candidates = []
+    for line in reply.splitlines():
+        if line.strip().upper().startswith('URL:'):
+            for found in _CN_URL_IN_TEXT.findall(line):
+                found = found.rstrip(_CN_TRAILING_PUNCT)
+                if found not in candidates:
+                    candidates.append(found)
+    log_to_file(f"LINK SEARCH ({model_name}): claim: {claim} | candidates: {candidates or 'none'}")
+    return claim, candidates[:3]
+
+
+def _page_supports_claim(claim, note_text, page_text, url):
+    """Have a cheap model confirm, from the page's own text, that it supports the claim."""
+    excerpt = _relevant_excerpt(page_text, claim)
+    prompt = (
+        'You are checking a citation for a Community Note.\n\n'
+        f'Claim the citation must support:\n{claim}\n\n'
+        f'Full note, for context:\n{note_text}\n\n'
+        f'Text extracted from {url}:\n"""\n{excerpt}\n"""\n\n'
+        'Does this page clearly state or directly support the claim? Paraphrase is fine, '
+        'but a page that is only about the same topic is not enough.\n'
+        'Answer with exactly one line: "SUPPORTS: yes - <short reason>" or "SUPPORTS: no - <short reason>"'
+    )
+    anthropic_client = _get_llm_clients()[3]
+    response = anthropic_client.messages.create(
+        model='claude-haiku-4-5', max_tokens=200,
+        messages=[{'role': 'user', 'content': prompt}],
+    )
+    answer = ' '.join(b.text for b in response.content if getattr(b, 'type', '') == 'text').strip()
+    return answer.lower().startswith('supports: yes'), answer
+
+
+def _find_readable_replacement(note_text, bad_url, reason, log_to_file):
+    """Up to CN_LINK_REPLACEMENT_ATTEMPTS searches (Claude, then Grok) for a readable page
+    that supports the same claim. Returns the replacement URL or None."""
+    rejected = {bad_url: reason}
+    blocked = load_blocked_domains()
+    apis = ['anthropic', 'xai']
+    for attempt in range(CN_LINK_REPLACEMENT_ATTEMPTS):
+        api = apis[attempt % len(apis)]
+        try:
+            claim, candidates = _search_for_sources(note_text, bad_url, reason, rejected, api, log_to_file)
+        except Exception as e:
+            log_to_file(f"LINK SEARCH ERROR (attempt {attempt + 1}, {api}): {e}")
+            continue
+        for candidate in candidates:
+            if candidate in rejected:
+                continue
+            if candidate.lower().split('?')[0].endswith('.pdf'):
+                rejected[candidate] = 'PDF, its text cannot be checked against the claim'
+                continue
+            if is_known_blocked_domain(_domain_of(candidate), blocked):
+                rejected[candidate] = 'site blocks automated readers'
+                continue
+            result = check_link_readable(candidate)
+            record_link_result(candidate, result['status'])
+            if result['status'] != 'readable' or not result['text']:
+                why = result['detail'] if result['status'] != 'readable' else 'PDF, its text cannot be checked against the claim'
+                rejected[candidate] = f"{result['status']}: {why}"
+                log_to_file(f"LINK CANDIDATE REJECTED: {candidate} ({rejected[candidate]})")
+                continue
+            try:
+                supports, verdict = _page_supports_claim(claim, note_text, result['text'], result['url'])
+            except Exception as e:
+                rejected[candidate] = f'support check failed: {e}'
+                log_to_file(f"LINK CANDIDATE REJECTED: {candidate} (support check error: {e})")
+                continue
+            if supports:
+                log_to_file(f"LINK CANDIDATE ACCEPTED: {candidate} ({verdict})")
+                return result['url']
+            rejected[candidate] = f'does not support the claim ({verdict})'
+            log_to_file(f"LINK CANDIDATE REJECTED: {candidate} ({verdict})")
+    return None
+
+
+def _remove_url_from_note(note_text, url):
+    text = note_text.replace(url, '', 1)
+    text = re.sub(r'\(\s*\)|\[\s*\]', '', text)
+    text = re.sub(r'(?i)\b(sources?|via|see)\s*:?\s*(?=$|\n)', '', text)
+    text = re.sub(r'[ \t]+([.,;:])', r'\1', text)
+    text = re.sub(r'[ \t]{2,}', ' ', text)
+    text = re.sub(r'\n{3,}', '\n\n', text)
+    return text.strip()
+
+
+def repair_note_links(note_text, log_to_file):
+    """Check every link in a note; replace or drop those the bot can't read.
+
+    Returns (new_note_text, summary, unfixed) where unfixed maps each link that
+    is still unreadable to the reason, for the model's revision feedback.
+    """
+    urls = []
+    for raw in _CN_URL_IN_TEXT.findall(note_text):
+        url = raw.rstrip(_CN_TRAILING_PUNCT)
+        if url not in urls:
+            urls.append(url)
+    if not urls:
+        return note_text, 'no links', {}
+
+    results = {}
+    for url in urls:
+        result = check_link_readable(url)
+        results[url] = result
+        record_link_result(url, result['status'])
+        log_to_file(f"LINK CHECK: {result['status'].upper()} - {url} ({result['detail']})")
+
+    bad = [u for u in urls if results[u]['status'] != 'readable']
+    if not bad:
+        summary = f'all {len(urls)} links readable'
+        log_to_file(f"LINK REPAIR: {summary}")
+        return note_text, summary, {}
+
+    new_text = note_text
+    replaced, unfixed = 0, {}
+    readable_count = len(urls) - len(bad)
+    for url in bad:
+        reason = f"{results[url]['status']}: {results[url]['detail']}"
+        if _note_names_outlet(new_text, url):
+            # A URL-only swap would leave the outlet's name attached to another source
+            log_to_file(f"LINK NOT SWAPPED: {url} - the note names this outlet, so the wording must change too")
+            unfixed[url] = f"{reason}; the note names this outlet, so rewrite that attribution for the new source"
+            continue
+        new_url = _find_readable_replacement(new_text, url, reason, log_to_file)
+        if new_url:
+            new_text = new_text.replace(url, new_url, 1)
+            replaced += 1
+            readable_count += 1
+            log_to_file(f"LINK REPLACED: {url} -> {new_url}")
+        else:
+            unfixed[url] = reason
+
+    dropped = 0
+    for url in list(unfixed):
+        if readable_count > 0 and not _note_names_outlet(new_text, url):
+            new_text = _remove_url_from_note(new_text, url)
+            dropped += 1
+            del unfixed[url]
+            log_to_file(f"LINK DROPPED: {url} (no readable replacement found; the note still has a readable source)")
+        else:
+            log_to_file(f"LINK UNFIXED: {url} ({unfixed[url]})")
+
+    summary = (f"{len(urls)} links: {len(urls) - len(bad)} readable, {replaced} replaced, "
+               f"{dropped} dropped, {len(unfixed)} unfixed")
+    log_to_file(f"LINK REPAIR: {summary}")
+    return new_text, summary, unfixed
+
+
 def verify_note_helpfulness_adversarial(note_text, post_text, context, username, log_to_file):
     """
     Use the full fact_check module adversarially to verify if a proposed Community Note
@@ -5921,8 +6372,10 @@ def fetch_and_process_community_notes(user_id=None, max_results=5, test_mode=Tru
             post_created_at = post_data.get('created_at', 'unknown')
             timestamp_context = f"\n- IMPORTANT TEMPORAL CONTEXT: The post you are fact-checking was posted on {post_created_at}. When evaluating time-sensitive claims (like 'yesterday', 'today', 'recently', etc.), interpret them relative to this post date, NOT the current date. Example: If the post says 'yesterday' and was posted on Jan 8, 2026, it refers to Jan 7, 2026."
             
+            cn_blocked_hint = blocked_domains_hint()
             context['context_instructions'] = f"\nPrompt: This post has been flagged as potentially needing a Community Note. Analyze it for misleading claims and create a draft community note{timestamp_context}{suggested_urls_text}{score_guidance}{examples_text}\n\
-                - CRITICAL URL REQUIREMENTS: Provide ONLY direct, specific source URLs (e.g., https://nytimes.com/2025/12/specific-article-title, NOT generic pages like https://nytimes.com/search). URLs must link directly to the exact article, study, or data that supports your fact-check. Do NOT use search pages, photo galleries, media indexes, or landing pages. Each URL must be a complete, working link to a source that ***supports the content of your note***.\n\
+                - CRITICAL URL REQUIREMENTS: Provide ONLY direct, specific source URLs (e.g., https://news-site.com/2025/12/specific-article-title, NOT generic pages like https://news-site.com/search). URLs must link directly to the exact article, study, or data that supports your fact-check. Do NOT use search pages, photo galleries, media indexes, or landing pages. Each URL must be a complete, working link to a source that ***supports the content of your note***.\n\
+                - CRITICAL: Only cite pages that can be read without a login, paywall, or bot check. These sites block automated readers, so cite other sources for the same facts: {cn_blocked_hint}\n\
                 - CRITICAL: Double check time sensitve information with a web search (current status of public figures, laws etc.)\n\
                 - CRITICAL: Remain anonymous: Do not say who you are. Do not mention the models. Do not talk about consensus of the models \n\
                 - Search for information on drafting successful community notes if needed.\n\
@@ -6095,6 +6548,8 @@ def fetch_and_process_community_notes(user_id=None, max_results=5, test_mode=Tru
                 """,
                 re.VERBOSE,
             )
+            # Replace or drop cited pages the bot can't read (see repair_note_links)
+            clean_note_text, link_repair_summary, unreadable_links = repair_note_links(clean_note_text, log_to_file)
             urls_in_note = url_pattern.findall(clean_note_text)
             
             # Calculate effective length (URLs count as 1 char each for Community Notes)
@@ -6145,12 +6600,10 @@ def fetch_and_process_community_notes(user_id=None, max_results=5, test_mode=Tru
                     if not url.startswith(('http://', 'https://')):
                         url = 'https://' + url
                     
-                    # Use browser-like headers to avoid anti-bot protection (e.g. Wikipedia, NYTimes)
-                    headers = {
-                        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36',
-                        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-                        'Accept-Language': 'en-US,en;q=0.5',
-                    }
+                    # Same honest link-checker headers as repair_note_links, so a page that
+                    # passed link repair also passes this check (a fake Chrome user agent
+                    # is blocked by bot protection on many sites).
+                    headers = _CN_BROWSER_HEADERS
                     
                     # Retry logic: Twitter docs say "retries for a short time"
                     for attempt in range(2):
@@ -6250,6 +6703,10 @@ def fetch_and_process_community_notes(user_id=None, max_results=5, test_mode=Tru
             
             # 2. URL Validity (95%+ must pass) - Uses Twitter's official validator logic
             url_valid, url_details = validate_url_validity(clean_note_text)
+            if not url_valid and unreadable_links:
+                url_details += (" | Unreadable links - replace each with a different, readable page that supports the same claim"
+                                " (and update any outlet named in the text): "
+                                + "; ".join(f"{u} ({why})" for u, why in unreadable_links.items()))
             validation_results.append(("UrlValidity", url_valid, url_details))
             
             # 3. Twitter's Evaluate Note API - Always evaluate on initial attempt
@@ -6601,7 +7058,11 @@ def fetch_and_process_community_notes(user_id=None, max_results=5, test_mode=Tru
                                 
                                 retry_user_msg += "\n"
                         
-                        retry_user_msg += "Please provide a revised note that addresses all validation issues. Provide ONLY the note text, no commentary or attribution."
+                        retry_user_msg += ("Please provide a revised note that addresses all validation issues. "
+                                           "Reply in exactly this format, with no attribution:\n"
+                                           "REASONING: <one or two sentences>\n"
+                                           "NOTE: <the full revised note text, including its source URLs>\n"
+                                           "CLASSIFICATION: <misinformed_or_potentially_misleading or not_misleading>")
                         
                         # Print full prompt to console for debugging
                         print(f"\n{'='*80}")
@@ -6660,6 +7121,17 @@ def fetch_and_process_community_notes(user_id=None, max_results=5, test_mode=Tru
                         
                         retry_reasoning = ' '.join(section_lines['reasoning']).strip()
                         retry_note = ' '.join(section_lines['note']).strip()
+                        # Models often reply with just the note text and no headings; the parser
+                        # used to read that as an empty note (83% of retries were lost this way).
+                        reply_text = '\n'.join(filtered_lines).strip()
+                        has_headings = any(section_lines.values())
+                        if not retry_note and not has_headings and reply_text and not reply_text.startswith(('Error:', 'Search yielded no useful results')):
+                            reply_lines = [l.strip() for l in reply_text.split('\n') if l.strip()]
+                            # Drop a lead-in such as "Here is the revised note:"
+                            if len(reply_lines) > 1 and reply_lines[0].endswith(':') and 'http' not in reply_lines[0]:
+                                reply_lines = reply_lines[1:]
+                            retry_note = ' '.join(reply_lines).strip().strip('"').strip()
+                            log_to_file("RETRY PARSE: reply had no NOTE: heading, using the whole reply as the note")
                         retry_classification = section_lines['classification'][0].strip() if section_lines['classification'] else ""
                         
                         # Use retry_note as clean_note_text
@@ -6698,6 +7170,8 @@ def fetch_and_process_community_notes(user_id=None, max_results=5, test_mode=Tru
                                 classification = "misinformed_or_potentially_misleading"
                                 log_to_file(f"CLASSIFICATION (RETRY FALLBACK): {classification} (note appears to correct misinformation)")
                         
+                        # Replace or drop cited pages the bot can't read (see repair_note_links)
+                        clean_note_text, link_repair_summary, unreadable_links = repair_note_links(clean_note_text, log_to_file)
                         urls_in_note = url_pattern.findall(clean_note_text)
                         text_without_urls = url_pattern.sub('', clean_note_text)
                         effective_length = len(text_without_urls) + len(urls_in_note)
@@ -6708,6 +7182,10 @@ def fetch_and_process_community_notes(user_id=None, max_results=5, test_mode=Tru
                         validation_results.append(("Length", length_valid, f"{effective_length}/280 chars" if length_valid else f"{effective_length}/280 chars - TOO LONG"))
                         
                         url_valid, url_details = validate_url_validity(clean_note_text)
+                        if not url_valid and unreadable_links:
+                            url_details += (" | Unreadable links - replace each with a different, readable page that supports the same claim"
+                                            " (and update any outlet named in the text): "
+                                            + "; ".join(f"{u} ({why})" for u, why in unreadable_links.items()))
                         validation_results.append(("UrlValidity", url_valid, url_details))
                         
                         # Re-run Twitter evaluation - call regardless of other validation results
