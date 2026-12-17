@@ -5842,10 +5842,15 @@ CLASSIFICATION:
 """
             
             try:
+                # Use a separate context: verification_context carries the reviewer's
+                # instructions and the note as the 'mention', which would override this prompt.
+                improvement_context = dict(verification_context)
+                improvement_context['mention_full_text'] = improvement_prompt
+                improvement_context['context_instructions'] = ''
                 improved_note = fact_check(
                     tweet_text=improvement_prompt,
                     tweet_id=f"cn_improve_{int(time.time())}",
-                    context=verification_context,
+                    context=improvement_context,
                     generate_only=True,
                     verbose=False,
                     enable_extended_thinking=args.enable_extended_thinking
@@ -6853,6 +6858,8 @@ def fetch_and_process_community_notes(user_id=None, max_results=5, test_mode=Tru
             # Initialize helpfulness verification variables (may be overwritten if verification runs)
             helpfulness_valid = True
             improvement_suggestions = ''
+            improved_note = ''
+            post_not_needed = False  # set when the verifier or a retry decides no note is needed
             
             if getattr(args, 'cn_verify_helpfulness', False) and basic_validations_passed:
                 print(f"[Community Notes] Running adversarial helpfulness verification (initial attempt)...")
@@ -6921,6 +6928,7 @@ def fetch_and_process_community_notes(user_id=None, max_results=5, test_mode=Tru
                         
                         if is_not_needed:
                             # Note flagged as not needed - skip this post and mark it
+                            post_not_needed = True
                             helpfulness_valid = False
                             helpfulness_details = f"Not needed: {reasoning[:100]}..."
                             log_to_file(f"HELPFULNESS: ✗ SKIP - Note not needed for this post")
@@ -7003,7 +7011,7 @@ def fetch_and_process_community_notes(user_id=None, max_results=5, test_mode=Tru
                 "content": original_note_with_attribution
             })
             
-            while retry_count <= max_retries:
+            while retry_count <= max_retries and not post_not_needed:
                 if failed_validations:
                     log_to_file(f"VALIDATION FAILED: {', '.join(failed_validations)} (attempt {retry_count + 1}/{max_retries + 1})")
                     if retry_count < max_retries:
@@ -7024,6 +7032,8 @@ def fetch_and_process_community_notes(user_id=None, max_results=5, test_mode=Tru
                             feedback += f"Twitter's official evaluation scored this note {twitter_claim_score}. Higher is better. Over 0.7 is a good score. The note is too opinionated. Focus on using neutral language rather than making subjective judgments."
                         if not helpfulness_valid and improvement_suggestions:
                             feedback += f"\n\nHELPFULNESS FEEDBACK (from adversarial verification):\n{improvement_suggestions}"
+                        if not helpfulness_valid and improved_note:
+                            feedback += f"\n\nSUGGESTED REWRITE (from a multi-model revision; use or adapt it, but keep it accurate, sourced, and within the length limit):\n{improved_note}"
                         # if not harassment_valid:
                         #     feedback += "Use neutral, professional tone - remove inflammatory language. "
                         # if not claim_valid:
@@ -7187,6 +7197,11 @@ def fetch_and_process_community_notes(user_id=None, max_results=5, test_mode=Tru
                         log_to_file(f"RETRY PARSED REASONING: {retry_reasoning[:200]}..." if len(retry_reasoning) > 200 else f"RETRY PARSED REASONING: {retry_reasoning}")
                         log_to_file(f"RETRY PARSED NOTE ({len(retry_note)} chars): {retry_note}")
                         log_to_file(f"RETRY PARSED CLASSIFICATION: {retry_classification}")
+
+                        if 'no note needed' in retry_note.lower():
+                            log_to_file("RETRY: Model now determined post doesn't require a note")
+                            post_not_needed = True
+                            break
                         
                         # Update classification from parsed CLASSIFICATION section or fallback
                         if retry_classification.lower() in ['not_misleading', 'not misleading']:
@@ -7339,6 +7354,7 @@ def fetch_and_process_community_notes(user_id=None, max_results=5, test_mode=Tru
                                     
                                     if is_not_needed:
                                         # Note flagged as not needed - skip this post and mark it
+                                        post_not_needed = True
                                         helpfulness_valid = False
                                         helpfulness_details = f"Not needed: {reasoning[:100]}..."
                                         log_to_file(f"HELPFULNESS: ✗ SKIP - Note not needed for this post (retry {retry_count + 1})")
@@ -7413,6 +7429,13 @@ def fetch_and_process_community_notes(user_id=None, max_results=5, test_mode=Tru
                     log_to_file(f"VALIDATION: ALL CHECKS PASSED")
                     break
             
+            # A verifier or retry decided the post doesn't need a note: a skip, not a failure
+            if post_not_needed:
+                log_to_file("SUBMISSION: SKIPPED (no note needed)")
+                log_to_file("")
+                posts_not_needing_notes += 1
+                continue
+
             # Skip submission if validation failed after retries
             if failed_validations:
                 log_to_file(f"SUBMISSION: SKIPPED (validation failed: {', '.join(failed_validations)})")
