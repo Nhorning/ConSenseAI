@@ -6859,7 +6859,8 @@ def fetch_and_process_community_notes(user_id=None, max_results=5, test_mode=Tru
             helpfulness_valid = True
             improvement_suggestions = ''
             improved_note = ''
-            post_not_needed = False  # set when the verifier or a retry decides no note is needed
+            post_not_needed = False  # set when the verifier decides no note is needed
+            last_retry_no_note = False  # True when the most recent retry model said no note is needed
             
             if getattr(args, 'cn_verify_helpfulness', False) and basic_validations_passed:
                 print(f"[Community Notes] Running adversarial helpfulness verification (initial attempt)...")
@@ -7032,6 +7033,8 @@ def fetch_and_process_community_notes(user_id=None, max_results=5, test_mode=Tru
                             feedback += f"Twitter's official evaluation scored this note {twitter_claim_score}. Higher is better. Over 0.7 is a good score. The note is too opinionated. Focus on using neutral language rather than making subjective judgments."
                         if not helpfulness_valid and improvement_suggestions:
                             feedback += f"\n\nHELPFULNESS FEEDBACK (from adversarial verification):\n{improvement_suggestions}"
+                        if last_retry_no_note:
+                            feedback += "\n\nThe previous model judged that no note is needed. Re-check this independently: if the post is misleading, write a sourced note; if it is not, reply NO NOTE NEEDED. "
                         if not helpfulness_valid and improved_note:
                             feedback += f"\n\nSUGGESTED REWRITE (from a multi-model revision; use or adapt it, but keep it accurate, sourced, and within the length limit):\n{improved_note}"
                         # if not harassment_valid:
@@ -7198,10 +7201,12 @@ def fetch_and_process_community_notes(user_id=None, max_results=5, test_mode=Tru
                         log_to_file(f"RETRY PARSED NOTE ({len(retry_note)} chars): {retry_note}")
                         log_to_file(f"RETRY PARSED CLASSIFICATION: {retry_classification}")
 
-                        if 'no note needed' in retry_note.lower():
-                            log_to_file("RETRY: Model now determined post doesn't require a note")
-                            post_not_needed = True
-                            break
+                        # One cheaper retry model saying no note is needed doesn't end the attempt:
+                        # the remaining retries (from other companies) still get a chance.
+                        # Only the final attempt's verdict decides the post is a skip.
+                        last_retry_no_note = 'no note needed' in retry_note.lower()
+                        if last_retry_no_note:
+                            log_to_file(f"RETRY: {model_info['name']} judged that no note is needed")
                         
                         # Update classification from parsed CLASSIFICATION section or fallback
                         if retry_classification.lower() in ['not_misleading', 'not misleading']:
@@ -7414,6 +7419,10 @@ def fetch_and_process_community_notes(user_id=None, max_results=5, test_mode=Tru
                             validation_results.append(("HelpfulnessVerification", True, helpfulness_details))
                             log_to_file(f"HELPFULNESS VERIFICATION: Skipped (basic validations still failing)")
                         
+                        if last_retry_no_note:
+                            # Never submit a 'NO NOTE NEEDED' reply as a note, even if it happens to include a URL
+                            validation_results.append(("NoNoteNeeded", False, "Retry model judged that no note is needed"))
+
                         log_to_file("RETRY VALIDATION RESULTS:")
                         for name, passed, details in validation_results:
                             status = "✓ PASS" if passed else "✗ FAIL"
@@ -7429,8 +7438,8 @@ def fetch_and_process_community_notes(user_id=None, max_results=5, test_mode=Tru
                     log_to_file(f"VALIDATION: ALL CHECKS PASSED")
                     break
             
-            # A verifier or retry decided the post doesn't need a note: a skip, not a failure
-            if post_not_needed:
+            # The verifier, or the final retry, decided the post doesn't need a note: a skip, not a failure
+            if post_not_needed or (failed_validations and last_retry_no_note):
                 log_to_file("SUBMISSION: SKIPPED (no note needed)")
                 log_to_file("")
                 posts_not_needing_notes += 1
