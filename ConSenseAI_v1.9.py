@@ -414,6 +414,11 @@ def get_score_distribution(username):
         'count': total
     }
 
+# ClaimOpinion score buckets, empirically matched to Twitter's verification reports
+CN_HIGH_SCORE_THRESHOLD = 0.145
+CN_LOW_SCORE_THRESHOLD = -2.109
+
+
 def should_reject_score(username, score):
     """
     Determine if a score should be rejected based on rolling distribution.
@@ -432,9 +437,9 @@ def should_reject_score(username, score):
     dist = get_score_distribution(username)
     
     # Predict what bucket this score would be (empirically determined from Twitter verification)
-    if score >= 0.145:
+    if score >= CN_HIGH_SCORE_THRESHOLD:
         predicted_bucket = "High"
-    elif score >= -2.109:
+    elif score >= CN_LOW_SCORE_THRESHOLD:
         predicted_bucket = "Medium"
     else:
         predicted_bucket = "Low"
@@ -3092,6 +3097,7 @@ def post_reflection_on_recent_bot_threads(n=10):
 
         # Gather conversations where the bot has posted and pick the most recent N
         convs_with_bot = []  # list of (most_recent_bot_time, conv_id, cache_entry, has_cn_note)
+        conv_primary_user = {}  # conv_id -> author of the first tweet the bot replied to in that thread
         for conv_id, cache_entry in chains.items():
             chain = cache_entry.get('chain', cache_entry) if isinstance(cache_entry, dict) else cache_entry
             most_recent_ts = 0
@@ -3110,11 +3116,17 @@ def post_reflection_on_recent_bot_threads(n=10):
                     except Exception:
                         pass
             
+            prev_author = None
             for entry in chain:
                 if not isinstance(entry, dict):
                     continue
                 t = entry.get('tweet', {})
                 tid = str(t.get('id')) if isinstance(t, dict) and t.get('id') is not None else None
+                if tid and tid in bot_ids and conv_id not in conv_primary_user and prev_author:
+                    conv_primary_user[conv_id] = prev_author
+                author = get_attr(t, 'author_id')
+                if author is not None and str(author) != str(BOT_USER_ID):
+                    prev_author = str(author)
                 created = t.get('created_at') if isinstance(t, dict) else None
                 # Normalize timestamp-ish value. Prefer created_at; if missing use tweet id as a fallback
                 ts = 0
@@ -3145,7 +3157,22 @@ def post_reflection_on_recent_bot_threads(n=10):
 
         # Sort by most_recent_ts desc and take top N
         convs_with_bot.sort(key=lambda x: x[0], reverse=True)
-        selected = convs_with_bot[:n]
+        # At most one thread per user, so one person's long run of questions can't
+        # take over the reflection. Threads with no identifiable user (e.g. CN-only) are kept.
+        selected = []
+        users_used = set()
+        skipped_repeat = 0
+        for item in convs_with_bot:
+            user_key = conv_primary_user.get(item[1])
+            if user_key and user_key in users_used:
+                skipped_repeat += 1
+                continue
+            if user_key:
+                users_used.add(user_key)
+            selected.append(item)
+            if len(selected) >= n:
+                break
+        print(f"[Reflection] Selected {len(selected)} threads from {len(users_used)} distinct users (skipped {skipped_repeat} repeat-user threads)")
 
         # Build a multi-thread context for fact_check using ancestor chains + Community Notes text
         summary_points = []
@@ -4162,18 +4189,25 @@ def get_tweet_context(tweet, includes=None, bot_username=None):
     visited = set()
     if context['ancestor_chain'] and not chain_complete:
         print(f"[Context Cache] Continuing ancestor chain from cached root")
-        ancestor_chain = context['ancestor_chain']
-        # Start from the root (oldest) tweet in cached chain
-        root_entry = ancestor_chain[0]
+        # The cached chain is stored root-first. Walk upward from its root, collecting only
+        # the new (older) parents, then put them in front of the cached chain afterwards.
+        continuing_from_cache = True
+        cached_chain = context['ancestor_chain']
+        ancestor_chain = []
+        root_entry = cached_chain[0]
         current_tweet = root_entry.get('tweet') if isinstance(root_entry, dict) else root_entry
+        cached_root_id = get_attr(current_tweet, 'id')  # cached tweets may be dicts
         # Mark all cached tweets as visited
-        for entry in ancestor_chain:
+        for entry in cached_chain:
             t = entry.get('tweet') if isinstance(entry, dict) else entry
             tid = get_attr(t, 'id')
             if tid:
                 visited.add(tid)
     else:
         print(f"[Context Cache] Incomplete cache for {conv_id} - building with API")
+        continuing_from_cache = False
+        cached_chain = []
+        cached_root_id = None
         ancestor_chain = []
         current_tweet = tweet
     
@@ -4251,14 +4285,15 @@ def get_tweet_context(tweet, includes=None, bot_username=None):
     try:
         while True:
             current_text = get_full_text(current_tweet)
-            print(f"[Ancestor Build] Processing tweet {current_tweet.id}, text length: {len(current_text)} chars")
-            quoted_responses = collect_quoted(getattr(current_tweet, 'referenced_tweets', None))
+            current_id = get_attr(current_tweet, 'id')  # tweets may be API objects or cached dicts
+            print(f"[Ancestor Build] Processing tweet {current_id}, text length: {len(current_text)} chars")
+            quoted_responses = collect_quoted(get_attr(current_tweet, 'referenced_tweets'))
             quoted = [qr.data for qr in quoted_responses]  # Extract data for storage
             quoted_from_api.extend(quoted)
             # Extract media and username, passing includes if available
             # For first iteration (current_tweet == tweet), use the includes passed to get_tweet_context
             # For subsequent iterations, use includes from when we fetched this parent (stored as parent_response.includes)
-            if current_tweet.id == tweet.id:
+            if str(current_id) == str(get_attr(tweet, 'id')):
                 current_includes = includes
             elif 'parent_response' in locals() and hasattr(parent_response, 'includes'):
                 current_includes = parent_response.includes
@@ -4272,7 +4307,7 @@ def get_tweet_context(tweet, includes=None, bot_username=None):
             # Extract username from includes
             username = None
             if current_includes:
-                tweet_author_id = getattr(current_tweet, 'author_id', None)
+                tweet_author_id = get_attr(current_tweet, 'author_id')
                 print(f"[Username Debug] Looking for author_id: {tweet_author_id}")
                 
                 # Handle both dict and object formats
@@ -4296,16 +4331,19 @@ def get_tweet_context(tweet, includes=None, bot_username=None):
             else:
                 print(f"[Username Debug] No includes available")
             
-            ancestor_chain.append({
-                "tweet": current_tweet,
-                "quoted_tweets": quoted,
-                "media": media,
-                "username": username
-            })
-            visited.add(current_tweet.id)
+            # The cached root is already in cached_chain; only add tweets that are new
+            if not (continuing_from_cache and str(current_id) == str(cached_root_id)):
+                ancestor_chain.append({
+                    "tweet": current_tweet,
+                    "quoted_tweets": quoted,
+                    "media": media,
+                    "username": username
+                })
+            visited.add(current_id)
             parent_id = None
-            if hasattr(current_tweet, 'referenced_tweets') and current_tweet.referenced_tweets:
-                for ref in current_tweet.referenced_tweets:
+            current_refs = get_attr(current_tweet, 'referenced_tweets')
+            if current_refs:
+                for ref in current_refs:
                     # Handle both dict and object formats
                     ref_type = ref.get('type') if isinstance(ref, dict) else (ref.type if hasattr(ref, 'type') else None)
                     ref_id = ref.get('id') if isinstance(ref, dict) else (ref.id if hasattr(ref, 'id') else None)
@@ -4361,11 +4399,15 @@ def get_tweet_context(tweet, includes=None, bot_username=None):
     except tweepy.TweepyException as e:
         print(f"Error building ancestor chain: {e}")
 
+    if continuing_from_cache:
+        # ancestor_chain holds only the newly found parents (newest first); after the
+        # reversal below they go in front of the root-first cached chain.
+        ancestor_chain = cached_chain[::-1] + ancestor_chain
     ancestor_chain = ancestor_chain[::-1]  # Root first
     context['ancestor_chain'] = ancestor_chain
 
     # NEW: Ensure the current mention is appended as the final entry with its media
-    if ancestor_chain and ancestor_chain[-1]['tweet'].id != tweet.id:
+    if ancestor_chain and str(get_attr(ancestor_chain[-1]['tweet'], 'id')) != str(get_attr(tweet, 'id')):
         mention_media = extract_media(tweet, includes)
         
         # Extract username from includes for the mention
@@ -4893,7 +4935,7 @@ parser.add_argument('--check_community_notes', type=lambda x: x.lower() in ['tru
 parser.add_argument('--cn_max_results', type=int, help='Max Community Notes eligible posts to process per cycle (default 5)', default=5)
 parser.add_argument('--cn_test_mode', type=lambda x: x.lower() in ['true', '1', 'yes'], help='If True, submit Community Notes in test mode (recommended for development, default True)', default=True)
 parser.add_argument('--cn_on_reflection', type=lambda x: x.lower() in ['true', '1', 'yes'], help='If True, run Community Notes check only on reflection cycle instead of main loop (default True)', default=True)
-parser.add_argument('--cn_skip_score_check', type=lambda x: x.lower() in ['true', '1', 'yes'], help='If True, auto-pass ClaimOpinion validation (still calls API for logging but ignores rejection, default True)', default=True)
+parser.add_argument('--cn_skip_score_check', type=lambda x: x.lower() in ['true', '1', 'yes'], help='If True, auto-pass ClaimOpinion validation for Medium and High scores (Low scores are still rejected; default True)', default=True)
 parser.add_argument('--cn_verify_helpfulness', type=lambda x: x.lower() in ['true', '1', 'yes'], help='If True, use adversarial LLM verification to check if note would be rated helpful before submission (default False)', default=False)
 parser.add_argument('--cn_max_retries', type=int, help='Max validation retries for Community Notes (total attempts = retries + 1, default 2)', default=2)
 parser.add_argument('--cn_smart_reflection', type=lambda x: x.lower() in ['true', '1', 'yes'], help='If True, dynamically adjust reflection cycle timing to hit daily writing limit for CN (requires --cn_on_reflection True, default False)', default=False)
@@ -6796,8 +6838,13 @@ def fetch_and_process_community_notes(user_id=None, max_results=5, test_mode=Tru
                                 # Rules: At least 30% must be High, no more than 30% can be Low
                                 should_reject, rejection_reason = should_reject_score(username, twitter_claim_score)
                                 
-                                if skip_score_check:
-                                    # Auto-pass validation but log the score prediction
+                                if skip_score_check and twitter_claim_score < CN_LOW_SCORE_THRESHOLD:
+                                    # Low-scored notes are rated helpful far less often, and each one uses a daily
+                                    # writing slot, so they are rejected even when the score check is skipped.
+                                    twitter_eval_valid = False
+                                    twitter_eval_details = f"Score: {twitter_claim_score:.3f} → Low (REJECTED: Low-scored notes are not submitted)"
+                                elif skip_score_check:
+                                    # Auto-pass Medium/High scores but log the score prediction
                                     twitter_eval_valid = True
                                     twitter_eval_details = f"{rejection_reason} (auto-passed via --cn_skip_score_check)"
                                 elif should_reject:
@@ -7286,8 +7333,13 @@ def fetch_and_process_community_notes(user_id=None, max_results=5, test_mode=Tru
                                             # Use dynamic threshold based on rolling score distribution
                                             should_reject, rejection_reason = should_reject_score(username, twitter_claim_score)
                                             
-                                            if skip_score_check:
-                                                # Auto-pass validation but log the score prediction
+                                            if skip_score_check and twitter_claim_score < CN_LOW_SCORE_THRESHOLD:
+                                                # Low-scored notes are rated helpful far less often, and each one uses a daily
+                                                # writing slot, so they are rejected even when the score check is skipped.
+                                                twitter_eval_valid = False
+                                                twitter_eval_details = f"Score: {twitter_claim_score:.3f} → Low (REJECTED: Low-scored notes are not submitted)"
+                                            elif skip_score_check:
+                                                # Auto-pass Medium/High scores but log the score prediction
                                                 twitter_eval_valid = True
                                                 twitter_eval_details = f"{rejection_reason} (auto-passed via --cn_skip_score_check)"
                                             elif should_reject:
