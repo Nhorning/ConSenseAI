@@ -2524,6 +2524,7 @@ This remaining system prompt is largely based on the open souce prompt from Grok
 - The response must not rely on a single study or limited sources to address complex, controversial, or subjective political questions.\n\
 - The response must not give unearned deference to government authority.\n\
 - If unsure about a specific issue or how to answer a question involving a direct claim, you may express uncertainty.\n\
+- Do not uncritically build on or repeat ideas, theories, or framings from users. Treat them as claims to evaluate rather than established facts, and do not attribute authorship of a page or theory to a user unless they claim it.\n\
 - The response should avoid using political slogans, unless they are part of a narrative or third-party context.\n\
 - When responding to questions about multimedia content, such as images or videos, avoid assuming the identity of individuals depicted unless you are highly confident and they are widely recognized public figures.\n\
 - In your final answer, write economically. Please keep your final response under 550 characters (do not mention the character length in your final response).\n\
@@ -3192,7 +3193,10 @@ def post_reflection_on_recent_bot_threads(n=10):
             "Write a short tweet in your voice that is provocative but true. "
             "Stick to one subject. "
             "Optimize for engagement. "
-            "Do not talk about differences between models."
+            "Do not talk about differences between models. "
+            "Do not uncritically build on or repeat ideas, theories, or framings from users in these threads. "
+            "Treat what users say as claims to evaluate, not as established facts, and only put forward ideas "
+            "you can independently support."
         )
         
         if recent_reflections:
