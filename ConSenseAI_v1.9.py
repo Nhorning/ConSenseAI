@@ -2268,8 +2268,12 @@ def run_model(system_prompt, user_msg, model, verdict, max_tokens=250, context=N
                 adjusted_max_tokens = max_tokens
                 if model['api'] == "anthropic" and enable_extended_thinking and "haiku" in model['name']:
                     thinking_budget = 1024
-                    # max_tokens must be greater than thinking budget, so add them together
-                    adjusted_max_tokens = max_tokens//5 + thinking_budget
+                    # max_tokens must be greater than the thinking budget. The budget is a soft
+                    # target and thinking often runs past it, so leave generous room for the
+                    # answer: with max_tokens//5 (~1,100 total) 27% of calls hit the cap and some
+                    # returned only a thinking block. Answer length is set by the prompt; this is
+                    # only a ceiling and is billed only as used.
+                    adjusted_max_tokens = thinking_budget + max(max_tokens, 3000)
                     thinking_config = {
                         "thinking": {
                             "type": "enabled",
