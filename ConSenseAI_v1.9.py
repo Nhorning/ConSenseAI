@@ -8034,6 +8034,20 @@ def fetch_and_process_community_notes(user_id=None, max_results=5, test_mode=Tru
     
     return notes_written
 
+CN_CHECK_INTERVAL_MINUTES = 150  # How often to look for notes while under the daily writing limit
+
+
+def read_last_cn_check_time():
+    """When the last Community Notes run finished (epoch seconds), from the file each run
+    writes at its end, so a restart doesn't reset the wait. None if unknown."""
+    try:
+        with open(COMMUNITY_NOTES_LAST_CHECK_FILE, 'r') as f:
+            ts = datetime.datetime.fromisoformat(f.read().strip()).timestamp()
+        return min(ts, time.time())
+    except Exception:
+        return None
+
+
 def calculate_smart_cn_reflection_interval(username, base_interval_minutes=3):
     """
     Calculate optimal wait time for CN reflection cycles to hit daily writing limit.
@@ -8194,95 +8208,19 @@ def calculate_smart_cn_reflection_interval(username, base_interval_minutes=3):
                 print(f"[CN Smart Reflection] Limit reached but no notes found, waiting 60 min")
                 return 60
         
-        # Calculate notes per reflection cycle from recent history in last 24h
-        # Look at timestamp gaps to estimate cycle boundaries
-        if len(notes_last_24h) >= 2:
-            # Calculate average notes per cycle by looking at timestamp clustering
-            # Assume notes written close together (within 30 min) are from same cycle
-            
-            cycles = []
-            current_cycle = [notes_last_24h[0]]
-            
-            for i in range(1, len(notes_last_24h)):
-                time_gap = (notes_last_24h[i]['timestamp'] - notes_last_24h[i-1]['timestamp']).total_seconds() / 60.0
-                
-                # If gap > 30 minutes, consider it a new cycle
-                if time_gap > 30:
-                    cycles.append(current_cycle)
-                    current_cycle = [notes_last_24h[i]]
-                else:
-                    current_cycle.append(notes_last_24h[i])
-            
-            # Add the last cycle
-            if current_cycle:
-                cycles.append(current_cycle)
-            
-            # Calculate average notes per cycle
-            if len(cycles) > 0:
-                notes_per_cycle = sum(len(c) for c in cycles) / len(cycles)
-                # Cap at cn_max_results: notes_per_cycle can never exceed the per-cycle fetch limit
-                max_per_cycle = getattr(args, 'cn_max_results', 5)
-                if notes_per_cycle > max_per_cycle:
-                    print(f"[CN Smart Reflection] Clamping notes_per_cycle {notes_per_cycle:.1f} → {max_per_cycle} (cn_max_results limit; likely cycle detection collapsed multiple runs)")
-                    notes_per_cycle = float(max_per_cycle)
-                else:
-                    print(f"[CN Smart Reflection] Detected {len(cycles)} cycles in last 24h, avg {notes_per_cycle:.1f} notes/cycle")
-            else:
-                notes_per_cycle = 1.0  # Default if we can't detect cycles
-        else:
-            # Not enough data, use a conservative estimate
-            notes_per_cycle = 1.0
-            print(f"[CN Smart Reflection] Not enough data for cycle detection, assuming {notes_per_cycle} notes/cycle")
-        
-        # Calculate required rate to hit WL in a rolling 24h window
-        # Target: WL notes per 24 hours
-        target_rate_per_hour = WL / 24.0  # notes per hour
-        
-        # Calculate how many cycles per hour we need to run
-        if notes_per_cycle > 0:
-            required_cycles_per_hour = target_rate_per_hour / notes_per_cycle
-            # Convert to wait time between cycles (in minutes)
-            optimal_wait = 60.0 / required_cycles_per_hour if required_cycles_per_hour > 0 else 360
-        else:
-            optimal_wait = 360  # Fallback
-        
-        # Apply constraints:
-        # - Minimum wait: base_interval_minutes (respect the base interval)
-        # - Maximum wait: 12 hours (720 minutes) to avoid excessive delays
-        # - If we're behind pace, use base_interval to catch up faster
-        
-        min_wait = base_interval_minutes
-        max_wait = 720  # 12 hours (increased from 6h to allow proper pacing)
-        
-        # Calculate current rate (notes per hour over last 24h)
-        if notes_written_24h > 0 and len(notes_last_24h) >= 2:
-            # Time span of notes written (from oldest to newest in last 24h)
-            time_span_hours = (notes_last_24h[-1]['timestamp'] - notes_last_24h[0]['timestamp']).total_seconds() / 3600.0
-            if time_span_hours > 0:
-                current_rate = notes_written_24h / time_span_hours
-            else:
-                current_rate = notes_written_24h  # All written in less than an hour
-        else:
-            current_rate = 0
-        
-        # If we're significantly behind pace (< 80% of target), use minimum wait to catch up
-        if current_rate < target_rate_per_hour * 0.8:  # Behind by 20% or more
-            wait_time = min_wait
-            print(f"[CN Smart Reflection] Behind pace (current: {current_rate:.2f}/hr, target: {target_rate_per_hour:.2f}/hr), using minimum wait: {wait_time:.0f} min")
-        else:
-            wait_time = max(min_wait, min(optimal_wait, max_wait))
-            cycles_per_day = (24 * 60) / wait_time if wait_time > 0 else 0
-            expected_notes_per_day = cycles_per_day * notes_per_cycle
-            print(f"[CN Smart Reflection] On pace, calculated optimal wait: {wait_time:.0f} min ({cycles_per_day:.1f} cycles/day × {notes_per_cycle:.1f} notes/cycle = {expected_notes_per_day:.1f} notes/day, target: {WL})")
-
-        
+        # Under the limit: check again on a fixed cadence. The old pace estimate divided
+        # the notes in the window by the time between the oldest and newest one, which
+        # swung between "far behind" (10-min checks, each posting a reflection) and
+        # "on pace" (7-hour waits) depending only on how the notes happened to cluster.
+        wait_time = max(base_interval_minutes, CN_CHECK_INTERVAL_MINUTES)
+        print(f"[CN Smart Reflection] Under the limit ({notes_written_24h}/{WL} notes in last 24h), next check in {wait_time:.0f} min")
         return wait_time
         
     except Exception as e:
         print(f"[CN Smart Reflection] Error calculating smart interval: {e}")
         import traceback
         print(traceback.format_exc())
-        return base_interval_minutes
+        return max(base_interval_minutes, CN_CHECK_INTERVAL_MINUTES)
 
 # The main loop
 def main():
@@ -8382,14 +8320,17 @@ def main():
             cn_smart_reflection = False
         
         if cn_smart_reflection:
-            last_cn_reflection_time = time.time()
+            # Count from when the last run finished, so a restart (including the automatic
+            # one after a dropped connection) doesn't push the next check back.
+            last_cn_reflection_time = read_last_cn_check_time() or time.time()
             print(f"[Main] Smart CN reflection enabled - calculating initial interval based on current rate...")
             # Calculate smart interval on startup rather than defaulting to base delay
             cn_next_check_minutes = calculate_smart_cn_reflection_interval(
-                username=username, 
-                base_interval_minutes=max(delay, 3)
+                username=username,
+                base_interval_minutes=max(delay, 10)
             )
-            print(f"[Main] Initial CN check interval: {cn_next_check_minutes:.0f} minutes (will recalculate after each cycle)")
+            since_last = (time.time() - last_cn_reflection_time) / 60.0
+            print(f"[Main] Initial CN check interval: {cn_next_check_minutes:.0f} minutes, last run finished {since_last:.0f} min ago (will recalculate after each cycle)")
         
         try:
             while True:
@@ -8465,8 +8406,9 @@ def main():
                                     print(f"[CN Smart Reflection] Error posting reflection: {reflection_error}")
                                     # Don't fail the whole cycle if reflection fails
                                 
-                                # Update last check time
-                                last_cn_reflection_time = current_time
+                                # Count the next wait from when this run finished, not when it
+                                # started: a run takes 15-30 min, which used to eat the whole wait.
+                                last_cn_reflection_time = time.time()
                                 
                                 # Calculate next check interval based on smart algorithm
                                 cn_next_check_minutes = calculate_smart_cn_reflection_interval(
