@@ -3066,6 +3066,91 @@ def create_tweet_with_reconnect(**kwargs):
         authenticate()
         return post_client.create_tweet(**kwargs)
 
+REFLECTION_SUBJECT_MEMORY = 10  # How many recent reflection subjects the model is told to avoid
+# AI assistants that show up in many unrelated threads; counting them as participants
+# would let one of them block every other thread they appear in.
+REFLECTION_IGNORED_USERNAMES = {'grok', 'askperplexity', 'perplexity_ai'}
+REFLECTION_IGNORED_AUTHOR_IDS = {'1720665183188922368'}  # @grok
+
+
+def _is_bot_rooted_thread(conv_id, chain, bot_ids):
+    """True if the conversation starts with one of the bot's own standalone posts
+    (a reflection or a Community Notes summary) rather than someone else's tweet."""
+    if str(conv_id) in bot_ids:
+        return True
+    for entry in chain or []:
+        if not isinstance(entry, dict):
+            continue
+        root = entry.get('tweet')
+        if root is None:
+            continue
+        if str(get_attr(root, 'author_id')) != str(BOT_USER_ID):
+            return False
+        refs = get_attr(root, 'referenced_tweets') or []
+        return not any(get_attr(r, 'type') == 'replied_to' for r in refs)
+    return False
+
+
+def label_reflection_subject(text):
+    """Ask Haiku for the broad subject of a reflection post, e.g. 'China and India economy'."""
+    try:
+        anthropic_client = _get_llm_clients()[3]
+        response = anthropic_client.messages.create(
+            model='claude-haiku-4-5', max_tokens=40,
+            messages=[{'role': 'user', 'content': (
+                'Name the broad subject of this post in 2 to 4 words, at the level a reader would use to say '
+                '"another post about ___". Use the general area, not the specific angle, industry, or statistic: '
+                'a post about Chinese steel mills, Chinese zombie firms, or Chinese household debt is '
+                '"China\'s economy"; a post about US GDP revisions or US consumer spending is "US economy". '
+                'Other examples: "AI model upgrades", "US election claims", "ancient Indian history". '
+                'Reply with the subject only.\n\n'
+                f'Post:\n"""\n{text}\n"""')}],
+        )
+        subject = ' '.join(b.text for b in response.content if getattr(b, 'type', '') == 'text').strip()
+        subject = subject.splitlines()[0].strip().strip('"\'.') if subject else ''
+        return subject[:80] or None
+    except Exception as e:
+        print(f"[Reflection] Could not label reflection subject: {e}")
+        return None
+
+
+def get_recent_reflection_subjects(limit=REFLECTION_SUBJECT_MEMORY):
+    """Subjects of the most recent reflections, newest first. Labels any recent
+    reflection that has none yet (e.g. ones posted before subjects were stored)."""
+    bot_tweets = load_bot_tweets(verbose=False)
+    reflection_ids = [str(i) for i in bot_tweets.get('_reflection_ids', [])]
+    subjects = dict(bot_tweets.get('_reflection_subjects', {}))
+    changed = False
+    recent = []
+    for tweet_id in reversed(reflection_ids):
+        if len(recent) >= limit:
+            break
+        subject = subjects.get(tweet_id)
+        if not subject:
+            text = bot_tweets.get(tweet_id)
+            if not isinstance(text, str) or not text:
+                continue
+            subject = label_reflection_subject(text)
+            if not subject:
+                continue
+            subjects[tweet_id] = subject
+            changed = True
+        recent.append(subject)
+    if changed:
+        try:
+            latest = load_bot_tweets(verbose=False)
+            stored = latest.get('_reflection_subjects', {})
+            stored.update(subjects)
+            latest['_reflection_subjects'] = {k: v for k, v in stored.items() if k in reflection_ids}
+            with _atomic_open(TWEETS_FILE) as f:
+                json.dump(latest, f, indent=2)
+        except Exception as e:
+            print(f"[Reflection] Could not save reflection subjects: {e}")
+    # Keep order, drop exact repeats so the list stays short
+    seen = set()
+    return [s for s in recent if not (s.lower() in seen or seen.add(s.lower()))]
+
+
 def post_reflection_on_recent_bot_threads(n=10):
     """Read the last N threads where the bot posted, generate a reflective tweet about them, and post it.
 
@@ -3097,12 +3182,19 @@ def post_reflection_on_recent_bot_threads(n=10):
 
         # Gather conversations where the bot has posted and pick the most recent N
         convs_with_bot = []  # list of (most_recent_bot_time, conv_id, cache_entry, has_cn_note)
-        conv_primary_user = {}  # conv_id -> author of the first tweet the bot replied to in that thread
+        conv_participants = {}  # conv_id -> every non-bot author in the thread
+        skipped_bot_rooted = 0
         for conv_id, cache_entry in chains.items():
             chain = cache_entry.get('chain', cache_entry) if isinstance(cache_entry, dict) else cache_entry
+            if _is_bot_rooted_thread(conv_id, chain, bot_ids):
+                # Replies to the bot's own reflections tend to stay on the reflection's
+                # subject, so reflecting on them feeds the same subject back in.
+                skipped_bot_rooted += 1
+                continue
             most_recent_ts = 0
             bot_found = False
             has_cn_note = False
+            participants = set()
             
             # Check if this conversation has a Community Note
             for post_id, cn_data in cn_written.items():
@@ -3116,17 +3208,16 @@ def post_reflection_on_recent_bot_threads(n=10):
                     except Exception:
                         pass
             
-            prev_author = None
             for entry in chain:
                 if not isinstance(entry, dict):
                     continue
                 t = entry.get('tweet', {})
                 tid = str(t.get('id')) if isinstance(t, dict) and t.get('id') is not None else None
-                if tid and tid in bot_ids and conv_id not in conv_primary_user and prev_author:
-                    conv_primary_user[conv_id] = prev_author
                 author = get_attr(t, 'author_id')
-                if author is not None and str(author) != str(BOT_USER_ID):
-                    prev_author = str(author)
+                if (author is not None and str(author) != str(BOT_USER_ID)
+                        and str(author) not in REFLECTION_IGNORED_AUTHOR_IDS
+                        and str(entry.get('username') or '').lower() not in REFLECTION_IGNORED_USERNAMES):
+                    participants.add(str(author))
                 created = t.get('created_at') if isinstance(t, dict) else None
                 # Normalize timestamp-ish value. Prefer created_at; if missing use tweet id as a fallback
                 ts = 0
@@ -3150,6 +3241,7 @@ def post_reflection_on_recent_bot_threads(n=10):
                     most_recent_ts = max(most_recent_ts, ts)
             if bot_found:
                 convs_with_bot.append((most_recent_ts, conv_id, cache_entry, has_cn_note))
+                conv_participants[conv_id] = participants
 
         if not convs_with_bot:
             print("[Reflection] No conversations with bot replies found in cache.")
@@ -3157,22 +3249,22 @@ def post_reflection_on_recent_bot_threads(n=10):
 
         # Sort by most_recent_ts desc and take top N
         convs_with_bot.sort(key=lambda x: x[0], reverse=True)
-        # At most one thread per user, so one person's long run of questions can't
-        # take over the reflection. Threads with no identifiable user (e.g. CN-only) are kept.
+        # No two threads may share a participant, so people who talk to the bot
+        # together (and keep returning to one subject) fill only one slot.
         selected = []
         users_used = set()
         skipped_repeat = 0
         for item in convs_with_bot:
-            user_key = conv_primary_user.get(item[1])
-            if user_key and user_key in users_used:
+            participants = conv_participants.get(item[1], set())
+            if participants & users_used:
                 skipped_repeat += 1
                 continue
-            if user_key:
-                users_used.add(user_key)
+            users_used |= participants
             selected.append(item)
             if len(selected) >= n:
                 break
-        print(f"[Reflection] Selected {len(selected)} threads from {len(users_used)} distinct users (skipped {skipped_repeat} repeat-user threads)")
+        print(f"[Reflection] Selected {len(selected)} threads with {len(users_used)} distinct participants "
+              f"(skipped {skipped_repeat} threads sharing a participant, {skipped_bot_rooted} threads started by the bot's own posts)")
 
         # Build a multi-thread context for fact_check using ancestor chains + Community Notes text
         summary_points = []
@@ -3226,14 +3318,24 @@ def post_reflection_on_recent_bot_threads(n=10):
             "you can independently support."
         )
         
-        if recent_reflections:
+        recent_subjects = get_recent_reflection_subjects(REFLECTION_SUBJECT_MEMORY)
+        if recent_subjects:
+            print(f"[Reflection] Recent reflection subjects to avoid: {recent_subjects}")
             prompt += (
-                "\n\nIMPORTANT: Avoid repeating themes, topics, or phrasing from your recent reflection posts below. "
-                "Find a NEW angle or subject to discuss: \n"
+                "\n\nIMPORTANT: Your recent reflections covered these subjects, newest first:\n"
+                + "".join(f"- {s}\n" for s in recent_subjects)
+                + "Write about a subject that is clearly different from every one of these. "
+                "A new angle, statistic, example, or sub-topic within one of these subjects is NOT a different "
+                "subject: after a post about China's economy, a post about Chinese factories, vendors, debt, or "
+                "consumers is the same subject. Pick a thread whose subject is not on this list. If every thread "
+                "is on one of these subjects, use the thread least related to them."
             )
+
+        if recent_reflections:
+            prompt += "\n\nYour most recent reflection posts. Do not reuse their wording:\n"
             for i, ref in enumerate(recent_reflections[:5], 1):
-                prompt += f"{i}. \"{ref}\"\n\nDo not reuse any of the themes or phrasing from the recent reflections above."
-        
+                prompt += f"{i}. \"{ref}\"\n"
+
         prompt += (
             "\nPost the text of the tweet only, without any additional commentary *Particularly* if you are in the final pass"
         )
@@ -3264,6 +3366,7 @@ def post_reflection_on_recent_bot_threads(n=10):
                     created_id = getattr(posted, 'id')
                 if created_id:
                     save_bot_tweet(created_id, reflection)
+                    new_subject = label_reflection_subject(reflection)
                     # Store this as the last reflection ID for baseline tracking
                     # Also maintain explicit _reflection_ids list for reliable identification
                     try:
@@ -3273,6 +3376,11 @@ def post_reflection_on_recent_bot_threads(n=10):
                         reflection_ids.append(str(created_id))
                         # Keep only the last 20 reflection IDs
                         bot_tweets['_reflection_ids'] = reflection_ids[-20:]
+                        subjects = bot_tweets.get('_reflection_subjects', {})
+                        if new_subject:
+                            subjects[str(created_id)] = new_subject
+                        bot_tweets['_reflection_subjects'] = {
+                            k: v for k, v in subjects.items() if k in bot_tweets['_reflection_ids']}
                         with _atomic_open(TWEETS_FILE) as f:
                             json.dump(bot_tweets, f, indent=2)
                         print(f"[Reflection] Posted reflection tweet {created_id} and updated baseline")
