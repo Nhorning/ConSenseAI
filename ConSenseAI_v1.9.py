@@ -2191,6 +2191,14 @@ from datetime import datetime
 import timeout_decorator
 import random
 
+# The cheap lower-tier models, shared by the fact-check panel, the reflection
+# subject labeler and the Community Notes retry rotation. Change models here only.
+LOW_TIER_MODELS = [
+    {"name": "grok-4.3", "api": "xai", "reasoning_effort": "low"},
+    {"name": "gpt-5.6-luna", "api": "openai"},
+    {"name": "claude-haiku-4-5", "api": "anthropic"},
+]
+
 _OPENAI_CITATION_IN_PARENS = re.compile(r'\s*\(\s*\[[^\]]*\]\((https?://[^)\s]+)\)\s*\)')
 _OPENAI_MARKDOWN_LINK = re.compile(r'\[[^\]]*\]\((https?://[^)\s]+)\)')
 
@@ -2529,11 +2537,10 @@ def fact_check(tweet_text, tweet_id, context=None, generate_only=False, verbose=
     xai_client_lower, xai_client_higher, openai_client, anthropic_client = _get_llm_clients()
 
     # Models and their clients - Updated to include vision model
+    low_tier_clients = {"xai": xai_client_lower, "openai": openai_client, "anthropic": anthropic_client}
     models = [
-        #lower tier (index 0-2)
-        {"name": "grok-4.3", "client": xai_client_lower, "api": "xai", "reasoning_effort": "low"},
-        {"name": "gpt-5.6-luna", "client": openai_client, "api": "openai"},
-        {"name": "claude-haiku-4-5", "client": anthropic_client, "api": "anthropic"},
+        #lower tier (index 0-2), from the shared LOW_TIER_MODELS list
+        *({**m, "client": low_tier_clients[m["api"]]} for m in LOW_TIER_MODELS),
         #higher tier (index 3-5)
         {"name": "grok-4.7", "client": xai_client_higher, "api": "xai"},
         {"name": "gpt-5.6-sol", "client": openai_client, "api": "openai"},
@@ -3174,19 +3181,11 @@ def _is_bot_rooted_thread(conv_id, chain, bot_ids):
     return False
 
 
-REFLECTION_LABEL_MODELS = [
-    # The same cheap lower-tier set fact_check() uses, in random order each call
-    {"name": "grok-4.3", "api": "xai"},
-    {"name": "gpt-5.6-luna", "api": "openai"},
-    {"name": "claude-haiku-4-5", "api": "anthropic"},
-]
-
-
 def _label_subject_with_model(model, prompt):
     """One labeling call to a lower-tier model, without tools. Returns the raw reply text."""
     xai_lower, _, openai_client, anthropic_client = _get_llm_clients()
     if model['api'] == 'xai':
-        chat = xai_lower.chat.create(model=model['name'], reasoning_effort='low')
+        chat = xai_lower.chat.create(model=model['name'], reasoning_effort=model.get('reasoning_effort', 'low'))
         chat.append(user(prompt))
         return chat.sample().content or ''
     if model['api'] == 'openai':
@@ -3213,7 +3212,7 @@ def label_reflection_subject(text):
         'Other examples: "AI model upgrades", "US election claims", "ancient Indian history". '
         'Reply with the subject only.\n\n'
         f'Post:\n"""\n{text}\n"""')
-    models = REFLECTION_LABEL_MODELS.copy()
+    models = LOW_TIER_MODELS.copy()
     random.SystemRandom().shuffle(models)
     for model in models:
         try:
@@ -7274,11 +7273,8 @@ def fetch_and_process_community_notes(user_id=None, max_results=5, test_mode=Tru
             # Pre-shuffle model list once for all retries (draw without replacement)
             import random
             secure_random = random.SystemRandom()
-            retry_model_list = [
-                {"name": "grok-4.3", "api": "xai"},
-                {"name": "gpt-5.4-mini", "api": "openai"},
-                {"name": "claude-haiku-4-5", "api": "anthropic"}
-            ]
+            # Name and API only: retries keep each model's default reasoning effort
+            retry_model_list = [{"name": m["name"], "api": m["api"]} for m in LOW_TIER_MODELS]
             secure_random.shuffle(retry_model_list)  # Shuffle once, then rotate through this order
             
             # Build conversation history for retries - start with original system prompt and context
