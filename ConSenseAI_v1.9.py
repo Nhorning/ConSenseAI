@@ -192,19 +192,31 @@ class LoggerWriter:
             self.file = None
 
     def _rotate_log(self):
-        if os.path.exists(self.filename):
-            try:
-                size_mb = os.path.getsize(self.filename) / (1024 * 1024)
-                if size_mb > LOG_MAX_SIZE_MB:
-                    for i in range(LOG_MAX_ROTATIONS - 1, 0, -1):
-                        old_name = f"{self.filename}.{i}"
-                        new_name = f"{self.filename}.{i+1}"
-                        if os.path.exists(old_name):
-                            os.rename(old_name, new_name)
-                    if os.path.exists(self.filename):
-                        os.rename(self.filename, f"{self.filename}.1")
-            except Exception:
-                pass
+        # Use our own handle's position: after a rotation the old code kept writing to the
+        # renamed file (output.log.1), which then grew without limit (one reached 84 MB).
+        try:
+            if self.file is None or self.file.tell() <= LOG_MAX_SIZE_MB * 1024 * 1024:
+                return
+        except Exception:
+            return
+        try:
+            self.file.close()
+        except Exception:
+            pass
+        try:
+            for i in range(LOG_MAX_ROTATIONS - 1, 0, -1):
+                old_name = f"{self.filename}.{i}"
+                new_name = f"{self.filename}.{i+1}"
+                if os.path.exists(old_name):
+                    os.rename(old_name, new_name)
+            if os.path.exists(self.filename):
+                os.rename(self.filename, f"{self.filename}.1")
+        except Exception:
+            pass
+        try:
+            self.file = open(self.filename, 'a')
+        except Exception:
+            self.file = None
 
     def write(self, text):
         try:
@@ -225,8 +237,11 @@ class LoggerWriter:
 
 
 # Redirect stdout/stderr to log file if possible
-sys.stdout = LoggerWriter('output.log')
-sys.stderr = LoggerWriter('output.log')
+# One shared writer: with separate stdout/stderr writers, a rotation by one left the
+# other still writing to the renamed file.
+_log_writer = LoggerWriter('output.log')
+sys.stdout = _log_writer
+sys.stderr = _log_writer
 
 def read_last_search_id(search_term: str):
     """Read the last processed tweet ID for a search term from JSON storage.
