@@ -3070,6 +3070,23 @@ def create_tweet_with_reconnect(**kwargs):
         authenticate()
         return post_client.create_tweet(**kwargs)
 
+
+def call_with_connection_retry(func, *args, **kwargs):
+    """Call func, retrying once if the connection dropped.
+
+    X closes idle keep-alive connections during the 3-minute wait between mention
+    checks. The first request afterwards fails with RemoteDisconnected, which used to
+    restart the whole bot (62 times in one week). The connection pool discards the
+    dead connection, so a single retry gets a fresh one. If the retry also fails
+    (a real outage), the error propagates and the main loop's network handling takes over.
+    """
+    try:
+        return func(*args, **kwargs)
+    except (ConnectionError, OSError) as e:  # requests' ConnectionError is an OSError subclass
+        print(f"[Network] Connection error ({e}); retrying once on a fresh connection...")
+        time.sleep(2)
+        return func(*args, **kwargs)
+
 REFLECTION_SUBJECT_MEMORY = 10  # How many recent reflection subjects the model is told to avoid
 # AI assistants that show up in many unrelated threads; counting them as participants
 # would let one of them block every other thread they appear in.
@@ -3785,7 +3802,8 @@ def fetch_and_process_mentions(user_id, username):
     sys.stdout.flush()  # Force immediate log update
     
     try:
-        mentions = read_client.get_users_mentions(
+        mentions = call_with_connection_retry(
+            read_client.get_users_mentions,
             id=user_id,
             since_id=last_tweet_id,
             max_results=5,
