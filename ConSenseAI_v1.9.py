@@ -3174,27 +3174,59 @@ def _is_bot_rooted_thread(conv_id, chain, bot_ids):
     return False
 
 
+REFLECTION_LABEL_MODELS = [
+    # The same cheap lower-tier set fact_check() uses, in random order each call
+    {"name": "grok-4.3", "api": "xai"},
+    {"name": "gpt-5.6-luna", "api": "openai"},
+    {"name": "claude-haiku-4-5", "api": "anthropic"},
+]
+
+
+def _label_subject_with_model(model, prompt):
+    """One labeling call to a lower-tier model, without tools. Returns the raw reply text."""
+    xai_lower, _, openai_client, anthropic_client = _get_llm_clients()
+    if model['api'] == 'xai':
+        chat = xai_lower.chat.create(model=model['name'], reasoning_effort='low')
+        chat.append(user(prompt))
+        return chat.sample().content or ''
+    if model['api'] == 'openai':
+        response = openai_client.responses.create(
+            model=model['name'], input=prompt, reasoning={'effort': 'low'})
+        return response.output_text or ''
+    response = anthropic_client.messages.create(
+        model=model['name'], max_tokens=40,
+        messages=[{'role': 'user', 'content': prompt}],
+    )
+    return ' '.join(b.text for b in response.content if getattr(b, 'type', '') == 'text')
+
+
 def label_reflection_subject(text):
-    """Ask Haiku for the broad subject of a reflection post, e.g. 'China and India economy'."""
-    try:
-        anthropic_client = _get_llm_clients()[3]
-        response = anthropic_client.messages.create(
-            model='claude-haiku-4-5', max_tokens=40,
-            messages=[{'role': 'user', 'content': (
-                'Name the broad subject of this post in 2 to 4 words, at the level a reader would use to say '
-                '"another post about ___". Use the general area, not the specific angle, industry, or statistic: '
-                'a post about Chinese steel mills, Chinese zombie firms, or Chinese household debt is '
-                '"China\'s economy"; a post about US GDP revisions or US consumer spending is "US economy". '
-                'Other examples: "AI model upgrades", "US election claims", "ancient Indian history". '
-                'Reply with the subject only.\n\n'
-                f'Post:\n"""\n{text}\n"""')}],
-        )
-        subject = ' '.join(b.text for b in response.content if getattr(b, 'type', '') == 'text').strip()
-        subject = subject.splitlines()[0].strip().strip('"\'.') if subject else ''
-        return subject[:80] or None
-    except Exception as e:
-        print(f"[Reflection] Could not label reflection subject: {e}")
-        return None
+    """Have a lower-tier model name the broad subject of a reflection post, e.g. "China's economy".
+
+    Rotates among the cheap models (random order per call, falling back to the next
+    model if one fails or replies with nothing) so no single model decides every label."""
+    prompt = (
+        'Name the broad subject of this post in 2 to 4 words, at the level a reader would use to say '
+        '"another post about ___". Use the general area, not the specific angle, industry, or statistic: '
+        'a post about Chinese steel mills, Chinese zombie firms, or Chinese household debt is '
+        '"China\'s economy"; a post about US GDP revisions or US consumer spending is "US economy". '
+        'Other examples: "AI model upgrades", "US election claims", "ancient Indian history". '
+        'Reply with the subject only.\n\n'
+        f'Post:\n"""\n{text}\n"""')
+    models = REFLECTION_LABEL_MODELS.copy()
+    random.SystemRandom().shuffle(models)
+    for model in models:
+        try:
+            subject = _label_subject_with_model(model, prompt).strip()
+        except Exception as e:
+            print(f"[Reflection] {model['name']} could not label reflection subject: {e}")
+            continue
+        subject = subject.splitlines()[0].strip().strip('"\'.*') if subject else ''
+        if subject:
+            print(f"[Reflection] Subject labeled by {model['name']}: {subject[:80]}")
+            return subject[:80]
+    print("[Reflection] Could not label reflection subject with any model")
+    return None
 
 
 def get_recent_reflection_subjects(limit=REFLECTION_SUBJECT_MEMORY):
