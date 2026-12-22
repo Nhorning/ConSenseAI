@@ -5130,7 +5130,7 @@ parser.add_argument('--cn_on_reflection', type=lambda x: x.lower() in ['true', '
 parser.add_argument('--cn_skip_score_check', type=lambda x: x.lower() in ['true', '1', 'yes'], help='If True, auto-pass ClaimOpinion validation for Medium and High scores (Low scores are still rejected; default True)', default=True)
 parser.add_argument('--cn_verify_helpfulness', type=lambda x: x.lower() in ['true', '1', 'yes'], help='If True, use adversarial LLM verification to check if note would be rated helpful before submission (default False)', default=False)
 parser.add_argument('--cn_max_retries', type=int, help='Max validation retries for Community Notes (total attempts = retries + 1, default 2)', default=2)
-parser.add_argument('--cn_smart_reflection', type=lambda x: x.lower() in ['true', '1', 'yes'], help='If True, dynamically adjust reflection cycle timing to hit daily writing limit for CN (requires --cn_on_reflection True, default False)', default=False)
+parser.add_argument('--cn_smart_reflection', type=lambda x: x.lower() in ['true', '1', 'yes'], help='If True, run Community Notes checks on their own timer: every 150 min while under the daily writing limit, otherwise when the oldest note ages out. Does not post reflections; those come only from --post_interval (requires --cn_on_reflection True, default False)', default=False)
 parser.add_argument('--enable_extended_thinking', type=lambda x: x.lower() in ['true', '1', 'yes'], help='If True, enable Claude extended thinking mode for better reasoning but higher token costs (default False)', default=False)
 args = parser.parse_args()  # Will error on unrecognized arguments
 
@@ -8505,19 +8505,10 @@ def main():
                                     post_client=post_client
                                 )
                                 
-                                # Post reflection on recent threads (includes CN notes)
-                                print(f"[CN Smart Reflection] Posting reflection on recent bot threads (including CN)")
-                                try:
-                                    reflection_count = int(args.post_interval)  # Use same count as regular reflections
-                                    created_id = post_reflection_on_recent_bot_threads(reflection_count)
-                                    if created_id:
-                                        print(f"[CN Smart Reflection] Reflection posted successfully: {created_id}")
-                                    else:
-                                        print(f"[CN Smart Reflection] Reflection post was skipped or failed")
-                                except Exception as reflection_error:
-                                    print(f"[CN Smart Reflection] Error posting reflection: {reflection_error}")
-                                    # Don't fail the whole cycle if reflection fails
-                                
+                                # No reflection here: reflections come only from the
+                                # every-post_interval-replies trigger below, so they follow
+                                # activity rather than this timer. (They still include CN threads.)
+
                                 # Count the next wait from when this run finished, not when it
                                 # started: a run takes 15-30 min, which used to eat the whole wait.
                                 last_cn_reflection_time = time.time()
