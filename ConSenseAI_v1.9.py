@@ -3,6 +3,59 @@ import requests
 import http.client
 import urllib3.exceptions
 
+TWITTERAPIIO_TIMEOUT = 15  # seconds; without one a stalled request could freeze the bot
+TWITTERAPIIO_GONE_FILE = 'twitterapiio_gone_ids.json'  # tweets twitterapi.io reported as deleted (HTTP 410)
+TWITTERAPIIO_GONE_MAX = 5000
+_twitterapiio_gone = None
+
+
+def _twitterapiio_gone_ids():
+    global _twitterapiio_gone
+    if _twitterapiio_gone is None:
+        try:
+            import json
+            with open(TWITTERAPIIO_GONE_FILE, 'r') as f:
+                _twitterapiio_gone = [str(i) for i in json.load(f)]
+        except Exception:
+            _twitterapiio_gone = []
+    return _twitterapiio_gone
+
+
+def _mark_twitterapiio_gone(tweet_id):
+    import json, os
+    gone = _twitterapiio_gone_ids()
+    if str(tweet_id) in gone:
+        return
+    gone.append(str(tweet_id))
+    del gone[:-TWITTERAPIIO_GONE_MAX]
+    try:
+        tmp = TWITTERAPIIO_GONE_FILE + '.tmp'
+        with open(tmp, 'w') as f:
+            json.dump(gone, f)
+        os.replace(tmp, TWITTERAPIIO_GONE_FILE)
+    except Exception as e:
+        print(f"[twitterapi.io] Could not save deleted-tweet list: {e}")
+
+
+def _fetch_twitterapiio_tweet(tweet_id, api_key):
+    """GET one tweet from twitterapi.io. Returns the parsed JSON, or None if the tweet is
+    deleted. Deleted tweets (HTTP 410) are remembered and never requested again: the same
+    150 deleted tweets were being re-requested up to 28 times each. Raises
+    requests.RequestException on other errors."""
+    if str(tweet_id) in _twitterapiio_gone_ids():
+        print(f"[twitterapi.io] Skipping tweet {tweet_id}: already known to be deleted")
+        return None
+    response = requests.get("https://api.twitterapi.io/twitter/tweets",
+                            headers={"X-API-Key": f"{api_key}"},
+                            params={"tweet_ids": f"{tweet_id}"},
+                            timeout=TWITTERAPIIO_TIMEOUT)
+    if response.status_code == 410:
+        print(f"[twitterapi.io] Tweet {tweet_id} is deleted (HTTP 410); remembering it")
+        _mark_twitterapiio_gone(tweet_id)
+        return None
+    response.raise_for_status()
+    return response.json()
+
 # Fetch the full text of a tweet using twitterapi.io
 def get_full_text_twitterapiio(tweet_id, api_key):
     """
@@ -17,13 +70,10 @@ def get_full_text_twitterapiio(tweet_id, api_key):
         print(f'attempting to fetch tweet {tweet_id} from twitterapi.io with key [None]')
     else:
         print(f'attempting to fetch tweet {tweet_id} from twitterapi.io with key {api_key[:10]}')
-    url = "https://api.twitterapi.io/twitter/tweets"
-    querystring = {"tweet_ids": f"{tweet_id}"}
-    headers = {"X-API-Key": f"{api_key}"}
     try:
-        response = requests.get(url, headers=headers, params=querystring)
-        response.raise_for_status()
-        data = response.json()
+        data = _fetch_twitterapiio_tweet(tweet_id, api_key)
+        if data is None:
+            return ""
         # twitterapi.io returns tweets under 'tweets' as a list of dicts
         tweets = data.get("tweets", [])
         if tweets and isinstance(tweets, list):
@@ -42,13 +92,10 @@ def get_tweet_data_twitterapiio(tweet_id, api_key):
     Returns a dict that mimics Tweepy's tweet structure for ancestor chain building.
     """
     print(f'[twitterapi.io Fallback] Fetching tweet {tweet_id} from twitterapi.io')
-    url = "https://api.twitterapi.io/twitter/tweets"
-    querystring = {"tweet_ids": f"{tweet_id}"}
-    headers = {"X-API-Key": f"{api_key}"}
     try:
-        response = requests.get(url, headers=headers, params=querystring)
-        response.raise_for_status()
-        data = response.json()
+        data = _fetch_twitterapiio_tweet(tweet_id, api_key)
+        if data is None:
+            return None
         tweets = data.get("tweets", [])
         if tweets and isinstance(tweets, list) and len(tweets) > 0:
             tweet_data = tweets[0]
