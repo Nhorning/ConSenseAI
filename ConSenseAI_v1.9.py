@@ -6331,6 +6331,7 @@ def fetch_and_process_community_notes(user_id=None, max_results=5, test_mode=Tru
     
     notes_written = 0
     posts_skipped_already_written = 0
+    posts_ai_note_limit = 0  # posts X refused because they already have the maximum number of AI notes
     posts_not_needing_notes = 0
     posts_failed_generation = 0
     posts = resp.get('data', [])
@@ -6451,6 +6452,10 @@ def fetch_and_process_community_notes(user_id=None, max_results=5, test_mode=Tru
         log_to_file(f"POST ID: {post_id}")
         # Skip if we've already written a note for this post
         if post_id in written_notes:
+            if written_notes[post_id].get('ai_note_limit_reached'):
+                log_to_file("STATUS: SKIPPED (post already has the maximum number of AI notes)")
+                posts_skipped_already_written += 1
+                continue
             # Check if it's marked as not_needed
             if written_notes[post_id].get('not_needed'):
                 print(f"[Community Notes] Post {post_id} previously flagged as not needing a note, skipping")
@@ -7836,6 +7841,27 @@ def fetch_and_process_community_notes(user_id=None, max_results=5, test_mode=Tru
                         }
                         notes_written += 1
                         continue
+                    elif submit_response.status_code == 403 and "number of ai api notes on this post has reached limit" in submit_response.text.lower():
+                        # X caps how many AI-written notes a post can have. This isn't our error:
+                        # record the post so later runs skip it, without a note text so it
+                        # doesn't count toward the daily writing limit or pacing.
+                        print(f"[Community Notes] Post {post_id} already has the maximum number of AI notes - skipping")
+                        log_to_file(f"SUBMISSION: SKIPPED (HTTP 403 - post already has the maximum number of AI notes)")
+                        log_to_file(f"ERROR RESPONSE: {submit_response.text}")
+                        if not args.dryrun:
+                            written_notes[post_id] = {
+                                "ai_note_limit_reached": True,
+                                "unsubmitted_note": clean_note_text,
+                                "timestamp": datetime.datetime.now().isoformat(),
+                                "post_text": post_text
+                            }
+                            try:
+                                with _atomic_open(COMMUNITY_NOTES_WRITTEN_FILE) as f:
+                                    json.dump(written_notes, f, indent=2)
+                            except Exception as save_error:
+                                log_to_file(f"Error saving AI-note-limit flag: {save_error}")
+                        posts_ai_note_limit += 1
+                        continue
                     elif submit_response.status_code == 403 and "daily limit" in submit_response.text.lower():
                         # Daily limit reached - stop processing to avoid wasting tokens
                         print(f"[Community Notes] DAILY LIMIT REACHED - stopping processing to save tokens")
@@ -7903,6 +7929,7 @@ def fetch_and_process_community_notes(user_id=None, max_results=5, test_mode=Tru
     log_to_file(f"  - Notes written/submitted: {notes_written}")
     log_to_file(f"  - Posts not needing notes: {posts_not_needing_notes}")
     log_to_file(f"  - Posts skipped (already processed): {posts_skipped_already_written}")
+    log_to_file(f"  - Posts skipped (already at X's limit of AI notes): {posts_ai_note_limit}")
     log_to_file(f"  - Failed generations: {posts_failed_generation}")
     log_to_file("=" * 80 + "\n")
     
@@ -8071,6 +8098,7 @@ def fetch_and_process_community_notes(user_id=None, max_results=5, test_mode=Tru
     print(f"  - Notes written/submitted: {notes_written}")
     print(f"  - Posts not needing notes: {posts_not_needing_notes}")
     print(f"  - Posts skipped (already processed): {posts_skipped_already_written}")
+    print(f"  - Posts skipped (already at X's limit of AI notes): {posts_ai_note_limit}")
     print(f"  - Failed generations: {posts_failed_generation}")
     print(f"[Community Notes] Full log saved to {log_filename}")
     
