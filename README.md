@@ -74,6 +74,11 @@ access_token=your_access_token
 access_token_secret=your_access_token_secret
 ```
 
+To look up missing or truncated public posts and recover parent posts when X
+rate-limits a thread, add `SORSA_API_KEY=your_sorsa_key` to your local `keys.txt`.
+This optional fallback sends post IDs to Sorsa and may consume credits. Omit
+the line to keep using the text available from X. Follow sync is separate.
+
 ### Run the Bot
 ```bash
 python ConSenseAI_v1.9.py \

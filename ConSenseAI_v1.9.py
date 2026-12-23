@@ -2,132 +2,65 @@ import signal
 import requests
 import http.client
 import urllib3.exceptions
-
-TWITTERAPIIO_TIMEOUT = 15  # seconds; without one a stalled request could freeze the bot
-TWITTERAPIIO_GONE_FILE = 'twitterapiio_gone_ids.json'  # tweets twitterapi.io reported as deleted (HTTP 410)
-TWITTERAPIIO_GONE_MAX = 5000
-_twitterapiio_gone = None
+from types import SimpleNamespace
 
 
-def _twitterapiio_gone_ids():
-    global _twitterapiio_gone
-    if _twitterapiio_gone is None:
-        try:
-            import json
-            with open(TWITTERAPIIO_GONE_FILE, 'r') as f:
-                _twitterapiio_gone = [str(i) for i in json.load(f)]
-        except Exception:
-            _twitterapiio_gone = []
-    return _twitterapiio_gone
-
-
-def _mark_twitterapiio_gone(tweet_id):
-    import json, os
-    gone = _twitterapiio_gone_ids()
-    if str(tweet_id) in gone:
-        return
-    gone.append(str(tweet_id))
-    del gone[:-TWITTERAPIIO_GONE_MAX]
-    try:
-        tmp = TWITTERAPIIO_GONE_FILE + '.tmp'
-        with open(tmp, 'w') as f:
-            json.dump(gone, f)
-        os.replace(tmp, TWITTERAPIIO_GONE_FILE)
-    except Exception as e:
-        print(f"[twitterapi.io] Could not save deleted-tweet list: {e}")
-
-
-def _fetch_twitterapiio_tweet(tweet_id, api_key):
-    """GET one tweet from twitterapi.io. Returns the parsed JSON, or None if the tweet is
-    deleted. Deleted tweets (HTTP 410) are remembered and never requested again: the same
-    150 deleted tweets were being re-requested up to 28 times each. Raises
-    requests.RequestException on other errors."""
-    if str(tweet_id) in _twitterapiio_gone_ids():
-        print(f"[twitterapi.io] Skipping tweet {tweet_id}: already known to be deleted")
+def _fetch_sorsa_tweet(tweet_id, api_key):
+    """Fetch one public post. A provider error is not evidence of deletion."""
+    if not api_key or not str(tweet_id).isdigit():
         return None
-    response = requests.get("https://api.twitterapi.io/twitter/tweets",
-                            headers={"X-API-Key": f"{api_key}"},
-                            params={"tweet_ids": f"{tweet_id}"},
-                            timeout=TWITTERAPIIO_TIMEOUT)
-    if response.status_code == 410:
-        print(f"[twitterapi.io] Tweet {tweet_id} is deleted (HTTP 410); remembering it")
-        _mark_twitterapiio_gone(tweet_id)
-        return None
-    response.raise_for_status()
-    return response.json()
-
-# Fetch the full text of a tweet using twitterapi.io
-def get_full_text_twitterapiio(tweet_id, api_key):
-    """
-    Fetch the full text of a tweet using twitterapi.io API.
-    Args:
-        tweet_id (str or int): The tweet ID to fetch.
-        api_key (str, optional): The API key for twitterapi.io. If None, loads from keys.txt.
-    Returns:
-        str: The full text of the tweet, or empty string on error.
-    """
-    if api_key is None:
-        print(f'attempting to fetch tweet {tweet_id} from twitterapi.io with key [None]')
-    else:
-        print(f'attempting to fetch tweet {tweet_id} from twitterapi.io with key {api_key[:10]}')
     try:
-        data = _fetch_twitterapiio_tweet(tweet_id, api_key)
-        if data is None:
-            return ""
-        # twitterapi.io returns tweets under 'tweets' as a list of dicts
-        tweets = data.get("tweets", [])
-        if tweets and isinstance(tweets, list):
-            tweet_obj = tweets[0] if len(tweets) > 0 else None
-            if tweet_obj and "text" in tweet_obj:
-                return tweet_obj["text"]
-        print(f"[twitterapi.io] No tweet text found for id {tweet_id}. Response: {data}")
-        return ""
-    except requests.RequestException as e:
-        print(f"Error fetching tweet {tweet_id} from twitterapi.io: {e}")
-        return ""
-
-def get_tweet_data_twitterapiio(tweet_id, api_key):
-    """
-    Fetch full tweet data from twitterapi.io as a fallback when rate limited.
-    Returns a dict that mimics Tweepy's tweet structure for ancestor chain building.
-    """
-    print(f'[twitterapi.io Fallback] Fetching tweet {tweet_id} from twitterapi.io')
-    try:
-        data = _fetch_twitterapiio_tweet(tweet_id, api_key)
-        if data is None:
+        response = requests.post(
+            "https://api.sorsa.io/v3/tweet-info",
+            headers={"ApiKey": api_key},
+            json={"tweet_link": str(tweet_id)},
+            timeout=15,
+            allow_redirects=False,
+        )
+        if response.status_code != 200:
+            print(f"[Sorsa] Tweet {tweet_id} lookup returned HTTP {response.status_code}")
             return None
-        tweets = data.get("tweets", [])
-        if tweets and isinstance(tweets, list) and len(tweets) > 0:
-            tweet_data = tweets[0]
-            
-            # Convert referenced_tweets to objects with .type and .id attributes
-            # Twitter API format: [{"type": "replied_to", "id": "123"}, ...]
-            referenced_tweets = []
-            for ref in tweet_data.get('referenced_tweets', []):
-                if isinstance(ref, dict):
-                    class RefObj:
-                        def __init__(self, ref_dict):
-                            self.type = ref_dict.get('type')
-                            self.id = ref_dict.get('id')
-                    referenced_tweets.append(RefObj(ref))
-            
-            # Create a simple dict that has the fields we need for ancestor chain building
-            return {
-                'id': tweet_data.get('id'),
-                'text': tweet_data.get('text', ''),
-                'author_id': tweet_data.get('author_id'),
-                'created_at': tweet_data.get('created_at'),
-                'conversation_id': tweet_data.get('conversation_id'),
-                'in_reply_to_user_id': tweet_data.get('in_reply_to_user_id'),
-                'referenced_tweets': referenced_tweets,
-                'entities': tweet_data.get('entities'),
-                'attachments': tweet_data.get('attachments')
-            }
-        print(f"[twitterapi.io Fallback] No tweet data found for id {tweet_id}")
+        tweet = response.json()
+    except (requests.RequestException, ValueError):
+        print(f"[Sorsa] Could not fetch tweet {tweet_id}")
         return None
-    except requests.RequestException as e:
-        print(f"[twitterapi.io Fallback] Error fetching tweet {tweet_id}: {e}")
+    if not isinstance(tweet, dict) or str(tweet.get("id")) != str(tweet_id):
         return None
+    if not isinstance(tweet.get("full_text"), str) or not tweet["full_text"].strip():
+        return None
+    return tweet
+
+
+def get_full_text_sorsa(tweet_id, api_key):
+    tweet = _fetch_sorsa_tweet(tweet_id, api_key)
+    return tweet["full_text"] if tweet else ""
+
+
+def get_tweet_data_sorsa(tweet_id, api_key):
+    """Translate a public post into the fields used by the ancestor walker."""
+    tweet = _fetch_sorsa_tweet(tweet_id, api_key)
+    if not tweet:
+        return None
+    user = tweet.get("user")
+    refs = []
+    parent_id = tweet.get("in_reply_to_tweet_id")
+    if parent_id and str(parent_id).isdigit() and str(parent_id) != "0":
+        refs.append(SimpleNamespace(type="replied_to", id=str(parent_id)))
+    quote = tweet.get("quoted_status")
+    if isinstance(quote, dict) and quote.get("id"):
+        refs.append(SimpleNamespace(type="quoted", id=str(quote["id"])))
+    return {
+        "id": tweet["id"],
+        "text": tweet["full_text"],
+        "author_id": user.get("id") if isinstance(user, dict) else None,
+        "created_at": tweet.get("created_at"),
+        "conversation_id": tweet.get("conversation_id_str"),
+        "in_reply_to_user_id": None,
+        "referenced_tweets": refs,
+        "entities": tweet.get("entities"),
+        "attachments": None,
+    }
+
 
 import json
 import os
@@ -586,10 +519,10 @@ def get_score_examples(username, num_high=3, num_low=3, offset=0):
         for example in helpful_examples + not_helpful_examples:
             if not example.get('post_text') and example.get('post_id'):
                 try:
-                    api_key = keys.get('TWITTERAPIIO_KEY')
+                    api_key = keys.get('SORSA_API_KEY')
                     if api_key:
                         print(f"[Score Examples] Fetching missing post text for {example['post_id']}")
-                        fetched_text = get_full_text_twitterapiio(example['post_id'], api_key)
+                        fetched_text = get_full_text_sorsa(example['post_id'], api_key)
                         if fetched_text:
                             example['post_text'] = fetched_text
                             # Update the stored data
@@ -2488,11 +2421,11 @@ def fact_check(tweet_text, tweet_id, context=None, generate_only=False, verbose=
         elif isinstance(t, dict) and 'text' in t:
             existing_text = t['text']
         
-        # Only call twitterapi.io if text might be truncated (180-280 chars)
+        # Only call Sorsa if text might be truncated (180-280 chars)
         tweet_id = getattr(t, 'id', None) if hasattr(t, 'id') else t.get('id', None) if isinstance(t, dict) else None
         if tweet_id and 180 <= len(existing_text) <= 280:
-            api_key = keys['TWITTERAPIIO_KEY']
-            text = get_full_text_twitterapiio(tweet_id, api_key)
+            api_key = keys.get('SORSA_API_KEY')
+            text = get_full_text_sorsa(tweet_id, api_key)
             if text:
                 return text
         
@@ -4436,7 +4369,7 @@ def get_tweet_context(tweet, includes=None, bot_username=None):
     
     quoted_from_api = []  # Collect any newly fetched quoted tweets
     # Special handling: if this mention is a retweet of another tweet, attempt to
-    # fetch the original full text (prefer twitterapi.io if configured) and
+    # fetch the original full text (prefer Sorsa if configured) and
     # ensure we reply to the retweeter's tweet (the incoming tweet id) rather
     # than the original tweet's id. This keeps replies visible in the retweeter's thread.
     try:
@@ -4460,16 +4393,16 @@ def get_tweet_context(tweet, includes=None, bot_username=None):
                             if isinstance(inc_obj, dict):
                                 original_text = inc_obj.get('text', '')
                     
-                    # Only use twitterapi.io if text might be truncated (180-280 chars)
+                    # Only use Sorsa if text might be truncated (180-280 chars)
                     if 180 <= len(original_text) <= 280:
                         try:
-                            if getattr(args, 'use_twitterapiio', False) and 'TWITTERAPIIO_KEY' in keys and keys.get('TWITTERAPIIO_KEY'):
-                                full_text = get_full_text_twitterapiio(rid, keys.get('TWITTERAPIIO_KEY'))
+                            if getattr(args, 'use_twitterapiio', False) and keys.get('SORSA_API_KEY'):
+                                full_text = get_full_text_sorsa(rid, keys.get('SORSA_API_KEY'))
                                 if full_text:
                                     original_text = full_text
                                     original_obj = {'id': str(rid), 'text': full_text}
                         except Exception as e:
-                            print(f"[Context] twitterapi.io fetch error for {rid}: {e}")
+                            print(f"[Context] Sorsa fetch error for {rid}: {e}")
 
                     # 3) Final fallback: call the official API
                     if not original_text:
@@ -4597,11 +4530,11 @@ def get_tweet_context(tweet, includes=None, bot_username=None):
                 else:
                     break
             except tweepy.TooManyRequests as e:
-                # Rate limit hit - try twitterapi.io as fallback
-                print(f"[Ancestor Build] Rate limit hit, falling back to twitterapi.io for tweet {parent_id}")
-                api_key = keys.get('TWITTERAPIIO_KEY')
+                # Rate limit hit - try Sorsa as fallback
+                print(f"[Ancestor Build] Rate limit hit, falling back to Sorsa for tweet {parent_id}")
+                api_key = keys.get('SORSA_API_KEY')
                 if api_key:
-                    tweet_dict = get_tweet_data_twitterapiio(parent_id, api_key)
+                    tweet_dict = get_tweet_data_sorsa(parent_id, api_key)
                     if tweet_dict:
                         # Convert dict to a simple object with attributes we can access
                         class TweetObj:
@@ -4609,12 +4542,12 @@ def get_tweet_context(tweet, includes=None, bot_username=None):
                                 for key, value in data.items():
                                     setattr(self, key, value)
                         current_tweet = TweetObj(tweet_dict)
-                        print(f"[twitterapi.io Fallback] Successfully fetched parent tweet {parent_id}")
+                        print(f"[Sorsa Fallback] Successfully fetched parent tweet {parent_id}")
                     else:
-                        print(f"[twitterapi.io Fallback] Failed to fetch tweet {parent_id}, stopping chain build")
+                        print(f"[Sorsa Fallback] Failed to fetch tweet {parent_id}, stopping chain build")
                         break
                 else:
-                    print(f"[Ancestor Build] No TWITTERAPIIO_KEY available, cannot continue chain build")
+                    print(f"[Ancestor Build] No SORSA_API_KEY available, cannot continue chain build")
                     break
             except tweepy.TweepyException as te:
                 print(f"[Ancestor Build] API error fetching parent {parent_id}: {te}")
@@ -4807,17 +4740,17 @@ def build_ancestor_chain(ancestor_chain, indent=0, from_cache=False, verbose=Tru
             else:
                 tweet_text = ''
             
-            # Only try twitterapi.io if text might be truncated AND not from cache
+            # Only try Sorsa if text might be truncated AND not from cache
             # (cached data already has full text from when it was originally fetched)
             if not from_cache and 180 <= len(tweet_text) <= 280:
-                api_key = keys['TWITTERAPIIO_KEY']
+                api_key = keys.get('SORSA_API_KEY')
                 try:
-                    full_text = get_full_text_twitterapiio(tweet_id, api_key)
+                    full_text = get_full_text_sorsa(tweet_id, api_key)
                     if full_text:
                         tweet_text = full_text
                 except Exception as e:
                     if verbose:
-                        print(f"[Ancestor Chain] Error fetching full text from twitterapi.io for {tweet_id}: {e}")
+                        print(f"[Ancestor Chain] Error fetching full text from Sorsa for {tweet_id}: {e}")
         if verbose:
             print(f"[Ancestor Chain] Tweet {tweet_id} text length in build: {len(tweet_text)} chars")
         
@@ -4850,17 +4783,17 @@ def build_ancestor_chain(ancestor_chain, indent=0, from_cache=False, verbose=Tru
                 else:
                     qt_text = ''
                 
-                # Only try twitterapi.io if text might be truncated AND not from cache
+                # Only try Sorsa if text might be truncated AND not from cache
                 if not from_cache and 180 <= len(qt_text) <= 280:
-                    api_key = keys.get('TWITTERAPIIO_KEY')
+                    api_key = keys.get('SORSA_API_KEY')
                     if api_key:
                         try:
-                            full_text = get_full_text_twitterapiio(qt_id, api_key)
+                            full_text = get_full_text_sorsa(qt_id, api_key)
                             if full_text:
                                 qt_text = full_text
                         except Exception as e:
                             if verbose:
-                                print(f"[Ancestor Chain] Error fetching quoted tweet {qt_id} from twitterapi.io: {e}")
+                                print(f"[Ancestor Chain] Error fetching quoted tweet {qt_id} from Sorsa: {e}")
             out += "  " * (indent + 1) + f"> {qt_text}{qt_author}\n"
         indent += 1
     return out
