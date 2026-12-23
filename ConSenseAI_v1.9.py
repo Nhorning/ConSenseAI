@@ -5161,7 +5161,7 @@ parser.add_argument('--cn_on_reflection', type=lambda x: x.lower() in ['true', '
 parser.add_argument('--cn_skip_score_check', type=lambda x: x.lower() in ['true', '1', 'yes'], help='If True, auto-pass ClaimOpinion validation for Medium and High scores (Low scores are still rejected; default True)', default=True)
 parser.add_argument('--cn_verify_helpfulness', type=lambda x: x.lower() in ['true', '1', 'yes'], help='If True, use adversarial LLM verification to check if note would be rated helpful before submission (default False)', default=False)
 parser.add_argument('--cn_max_retries', type=int, help='Max validation retries for Community Notes (total attempts = retries + 1, default 2)', default=2)
-parser.add_argument('--cn_smart_reflection', type=lambda x: x.lower() in ['true', '1', 'yes'], help='If True, dynamically adjust reflection cycle timing to hit daily writing limit for CN (requires --cn_on_reflection True, default False)', default=False)
+parser.add_argument('--cn_smart_reflection', type=lambda x: x.lower() in ['true', '1', 'yes'], help='If True, run Community Notes checks on their own timer: every 150 min while under the daily writing limit, otherwise when the oldest note from the last 24h ages out. Each check also posts a reflection on recent bot threads (requires --cn_on_reflection True, default False)', default=False)
 parser.add_argument('--enable_extended_thinking', type=lambda x: x.lower() in ['true', '1', 'yes'], help='If True, enable Claude extended thinking mode for better reasoning but higher token costs (default False)', default=False)
 args = parser.parse_args()  # Will error on unrecognized arguments
 
