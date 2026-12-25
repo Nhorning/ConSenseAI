@@ -7,6 +7,9 @@ TWITTERAPIIO_TIMEOUT = 15  # seconds; without one a stalled request could freeze
 TWITTERAPIIO_GONE_FILE = 'twitterapiio_gone_ids.json'  # tweets twitterapi.io reported as deleted (HTTP 410)
 TWITTERAPIIO_GONE_MAX = 5000
 _twitterapiio_gone = None
+# twitterapi.io shut down for good on Dec 19, 2026 and answers every request with HTTP 410.
+# Full text of long posts now comes from X's own API (note_tweet, see FullTextClient).
+TWITTERAPIIO_DISCONTINUED = True
 
 
 def _twitterapiio_gone_ids():
@@ -42,6 +45,8 @@ def _fetch_twitterapiio_tweet(tweet_id, api_key):
     deleted. Deleted tweets (HTTP 410) are remembered and never requested again: the same
     150 deleted tweets were being re-requested up to 28 times each. Raises
     requests.RequestException on other errors."""
+    if TWITTERAPIIO_DISCONTINUED:
+        return None
     if str(tweet_id) in _twitterapiio_gone_ids():
         print(f"[twitterapi.io] Skipping tweet {tweet_id}: already known to be deleted")
         return None
@@ -2146,6 +2151,73 @@ def check_and_follow_active_users(min_replies=3):
     
     print(f"[Auto-Follow] Successfully followed {followed_count}/{len(to_follow_this_cycle)} users this cycle ({len(to_follow) - followed_count} deferred)")
 
+import tweepy
+
+class FullTextClient(tweepy.Client):
+    """tweepy.Client that always gets the whole text of long posts.
+
+    X's API returns only the first 280 characters of a longer post in 'text'; the rest
+    comes only in the 'note_tweet' field, when asked for. Every tweet lookup through this
+    client asks for it and copies the full text (and its links) into the tweet's text and
+    entities, for the tweets in data and in includes alike, so all code downstream sees
+    the whole post.
+    """
+
+    @staticmethod
+    def _with_note_tweet(kwargs):
+        fields = kwargs.get('tweet_fields') or []
+        if isinstance(fields, str):
+            fields = fields.split(',')
+        if 'note_tweet' not in fields:
+            kwargs['tweet_fields'] = list(fields) + ['note_tweet']
+        return kwargs
+
+    @staticmethod
+    def _expand(response):
+        data = getattr(response, 'data', None)
+        # Build a new list: extending response.data itself would add the included
+        # (parent/quoted) tweets to the results, e.g. as if they were mentions.
+        tweets = list(data) if isinstance(data, list) else ([data] if data is not None else [])
+        includes = getattr(response, 'includes', None) or {}
+        tweets = tweets + list(includes.get('tweets', []) or [])
+        for tweet in tweets:
+            use_note_tweet_text(tweet)
+        return response
+
+    def get_tweet(self, *args, **kwargs):
+        return self._expand(super().get_tweet(*args, **self._with_note_tweet(kwargs)))
+
+    def get_tweets(self, *args, **kwargs):
+        return self._expand(super().get_tweets(*args, **self._with_note_tweet(kwargs)))
+
+    def search_recent_tweets(self, *args, **kwargs):
+        return self._expand(super().search_recent_tweets(*args, **self._with_note_tweet(kwargs)))
+
+    def get_users_tweets(self, *args, **kwargs):
+        return self._expand(super().get_users_tweets(*args, **self._with_note_tweet(kwargs)))
+
+    def get_users_mentions(self, *args, **kwargs):
+        return self._expand(super().get_users_mentions(*args, **self._with_note_tweet(kwargs)))
+
+
+def use_note_tweet_text(tweet):
+    """Put a long post's full text (from note_tweet) in its 'text' and 'entities'.
+
+    Works on tweepy Tweets and on plain dicts from the raw API. Does nothing for short posts.
+    """
+    raw = tweet if isinstance(tweet, dict) else getattr(tweet, 'data', None)
+    note = raw.get('note_tweet') if isinstance(raw, dict) else None
+    if not isinstance(note, dict) or not note.get('text'):
+        return
+    raw['text'] = note['text']
+    if note.get('entities'):
+        raw['entities'] = note['entities']
+    if not isinstance(tweet, dict):
+        tweet.text = note['text']
+        if note.get('entities'):
+            tweet.entities = note['entities']
+
+
 def load_keys():
     """Load keys from the key file. Format:
     XAPI_key=_kJsU_your_XAPI_KEY 
@@ -3706,7 +3778,7 @@ def authenticate():
     
     # Always use bearer for read_client (app-only, basic-tier app)
     # Note: wait_on_rate_limit=False so we can handle rate limits ourselves with proper loop breaking
-    read_client = tweepy.Client(bearer_token=keys['bearer_token'], wait_on_rate_limit=False)
+    read_client = FullTextClient(bearer_token=keys['bearer_token'], wait_on_rate_limit=False)
     print("Read client authenticated with Bearer Token (app-only, basic tier).")
     print(f"[DEBUG] Bearer token (first 20 chars): {keys['bearer_token'][:20]}...")
     print("[DEBUG] Please verify this bearer token matches your Basic tier app in the Twitter Developer Portal")
@@ -6341,7 +6413,7 @@ def fetch_and_process_community_notes(user_id=None, max_results=5, test_mode=Tru
         params = {
             "test_mode": str(test_mode).lower(),
             "max_results": max_results,
-            "tweet.fields": "author_id,created_at,referenced_tweets,attachments,entities,conversation_id,suggested_source_links,suggested_source_links_with_counts",
+            "tweet.fields": "author_id,created_at,referenced_tweets,attachments,entities,conversation_id,suggested_source_links,suggested_source_links_with_counts,note_tweet",
             "expansions": "attachments.media_keys,referenced_tweets.id,referenced_tweets.id.attachments.media_keys",
             "media.fields": "media_key,type,url,preview_image_url,alt_text,height,width"
         }
@@ -6478,6 +6550,8 @@ def fetch_and_process_community_notes(user_id=None, max_results=5, test_mode=Tru
     posts_failed_generation = 0
     posts = resp.get('data', [])
     includes = resp.get('includes', {})
+    for tweet in list(posts) + list(includes.get('tweets', []) or []):
+        use_note_tweet_text(tweet)  # long posts: the full text instead of the first 280 characters
     
     # Define writing limit calculation function (needed for early limit check in loop)
     def calculate_writing_limit(written_notes, username):
