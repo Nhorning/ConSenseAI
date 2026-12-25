@@ -2199,6 +2199,81 @@ LOW_TIER_MODELS = [
     {"name": "claude-haiku-4-5", "api": "anthropic"},
 ]
 
+# Known satire/parody accounts, keyed by numeric X user id (stable if the handle changes).
+# Posts from these accounts are jokes written in character: the bot answers them in kind
+# instead of fact-checking them literally. Add an account here to give it the same treatment;
+# 'bits' are the persona's running jokes, so the bot can play along in character.
+SATIRE_ACCOUNTS = {
+    "911290549541289986": {
+        "handle": "3YearLetterman",
+        # From Community Notes on this account rated helpful (X public notes data, Dec 2026).
+        "bits": "Coach is a youth football coaching legend with so many championship rings he struggles "
+                "to open doors; a licensed notary public (so it is illegal to correct him); IQ of 104, four points "
+                "higher than the maximum; drives a fully loaded Ford Taurus; an expert in waterbed financing; owns a "
+                "gently used set of World Book Encyclopedias; peaked in high school and hasn't stopped peaking; "
+                "his critics have never lettered in anything.",
+    },
+}
+
+def satire_handle(author_id):
+    account = SATIRE_ACCOUNTS.get(str(author_id or ''))
+    return account['handle'] if account else None
+
+def is_satire_account_link(url):
+    """True for a link to a listed satire account's own profile or posts on X.
+
+    X pages can't be read by the link checker, but helpful notes on these accounts
+    cite the account's own posts, so the bot is allowed to as well.
+    """
+    from urllib.parse import urlparse
+    parsed = urlparse(url if url.startswith(('http://', 'https://')) else 'https://' + url)
+    host = (parsed.hostname or '').lower()
+    if host.startswith(('www.', 'mobile.')):
+        host = host.split('.', 1)[1]
+    if host not in ('x.com', 'twitter.com'):
+        return False
+    first = parsed.path.strip('/').split('/')[0].lower()
+    return any(first == a['handle'].lower() for a in SATIRE_ACCOUNTS.values())
+
+def satire_account_instructions(context, mode):
+    """Extra prompt text when the tweet (or, for replies, a tweet above it) is from a satire account.
+
+    mode is 'note' for Community Notes and 'reply' for posts on X. Returns '' otherwise.
+    """
+    if not context:
+        return ''
+    account = SATIRE_ACCOUNTS.get(str(get_attr(context.get('mention'), 'author_id', '') or ''))
+    handle = account['handle'] if account else None
+    if account and mode == 'note':
+        # Modeled on the notes on this account that raters marked helpful and not helpful.
+        return (
+            f"\n- SATIRE ACCOUNT: This post is from @{handle}, a well-known satire/parody account whose posts are deadpan jokes written in character. "
+            "Do not fact-check it as if it were sincere. Community Notes on this account that raters marked HELPFUL play along with the bit: "
+            "a short, deadpan note written in character that responds to the specific joke in this post, as if earnestly backing the persona. "
+            f"The persona's running jokes: {account['bits']} "
+            "Notes rated NOT helpful were bare insults, ignored what the post said, or just said 'this is a parody account' with a paywalled link. "
+            "Write the note in that helpful style, under the same length limit, and classify it 'misinformed_or_potentially_misleading' as those notes were. "
+            "If the post's joke is an insult aimed at a real person (their ethnicity, nationality, looks or the like), do not play along: write NO NOTE NEEDED. Keep the humor aimed at the persona's bit, never at real people's families, private lives or political views, and state nothing false about a real person as fact. "
+            f"For the source, cite a relevant post by @{handle} or its profile, https://x.com/{handle} - these links are allowed even though x.com is on the blocked-sites list. "
+            f"Exception: if the post is a screenshot or repost presenting @{handle}'s joke as real, write a plain note instead saying it comes from @{handle}, a well-known parody account."
+        )
+    if handle and mode == 'reply':
+        return (
+            f"\n- SATIRE ACCOUNT: You are replying to @{handle}, a known satire/parody account whose posts are deadpan jokes written in character. "
+            "Do not fact-check it literally or treat it as sincere, and do not explain the joke. Reply in kind with brief, good-natured satire that plays along with the bit. "
+            "If there is a real fact worth getting right, work it into the joke. Keep the humor aimed at the bit, not at real people or political views."
+        )
+    if mode == 'reply':
+        for entry in context.get('ancestor_chain', []) or []:
+            tweet = entry.get('tweet') if isinstance(entry, dict) else None
+            ancestor_handle = satire_handle(get_attr(tweet, 'author_id', ''))
+            if ancestor_handle:
+                return (
+                    f"\n- SATIRE ACCOUNT: A post in this thread is from @{ancestor_handle}, a known satire/parody account. "
+                    "If you are asked about that post, say it is satire from a parody account rather than fact-checking it as sincere; you may play along lightly."
+                )
+    return ''
+
 _OPENAI_CITATION_IN_PARENS = re.compile(r'\s*\(\s*\[[^\]]*\]\((https?://[^)\s]+)\)\s*\)')
 _OPENAI_MARKDOWN_LINK = re.compile(r'\[[^\]]*\]\((https?://[^)\s]+)\)')
 
@@ -2519,7 +2594,10 @@ def fact_check(tweet_text, tweet_id, context=None, generate_only=False, verbose=
     
     #get instructions from context (if any)
     instructions = context['context_instructions'] if context and 'context_instructions' in context else ''
-    
+    # Satire accounts get answered in kind. Only contexts that carry a 'mention' (replies
+    # and Community Notes) can match; reflections, search terms and CN verification can't.
+    instructions += satire_account_instructions(context, 'note' if context and context.get('community_note') else 'reply')
+
     # Use full text for the mention. Prefer any full text computed by get_tweet_context()
     if context and context.get('mention_full_text'):
         full_mention_text = context.get('mention_full_text')
@@ -5472,6 +5550,18 @@ def check_link_readable(url):
         url = 'https://' + url
     if _CN_PLACEHOLDER_URL.search(url):
         return {'url': url, 'status': 'missing', 'detail': 'placeholder URL, not a real page', 'text': ''}
+    if is_satire_account_link(url):
+        # X pages can't be read, so confirm a cited post through the API instead: models can invent post ids.
+        status_id = re.search(r'/status(?:es)?/(\d+)', url)
+        if status_id:
+            try:
+                found = read_client.get_tweet(status_id.group(1), tweet_fields=['author_id'])
+                author = str(getattr(getattr(found, 'data', None), 'author_id', '') or '')
+            except Exception as e:
+                return {'url': url, 'status': 'blocked', 'detail': f'could not confirm the post exists ({type(e).__name__})', 'text': ''}
+            if not satire_handle(author):
+                return {'url': url, 'status': 'missing', 'detail': 'no such post by the satire account', 'text': ''}
+        return {'url': url, 'status': 'readable', 'detail': 'satire account\'s own post, allowed as its source', 'text': ''}
     status, detail, text = _classify_link_once(url)
     if status == 'temporary':
         time.sleep(3)
@@ -5699,7 +5789,8 @@ def repair_note_links(note_text, log_to_file):
     for url in urls:
         result = check_link_readable(url)
         results[url] = result
-        record_link_result(url, result['status'])
+        if not is_satire_account_link(url):  # don't let these clear x.com from the blocked list
+            record_link_result(url, result['status'])
         log_to_file(f"LINK CHECK: {result['status'].upper()} - {url} ({result['detail']})")
 
     bad = [u for u in urls if results[u]['status'] != 'readable']
@@ -5847,11 +5938,16 @@ def verify_note_helpfulness_adversarial(note_text, post_text, context, username,
     """
     
     # Build verification prompt with examples
+    satire_text = satire_account_instructions(context, 'note')
+    satire_line = (
+        f"\nNOTE ON THE AUTHOR:{satire_text}\n(A playful, in-character note is intended here, and raters have marked such notes helpful on this account: judge it against that style, and do not mark it down or rate it not_needed just for being playful or for the post being satire.)\n"
+        if satire_text else ""
+    )
     verification_prompt = f"""You are evaluating whether a proposed Community Note would be rated as HELPFUL or UNHELPFUL by Twitter/X users.
 
 ORIGINAL POST:
 {post_text}
-
+{satire_line}
 PROPOSED COMMUNITY NOTE:
 {note_text}
 
@@ -6082,7 +6178,7 @@ IMPROVEMENTS:
 
 ORIGINAL POST:
 {post_text}
-
+{satire_line}
 CURRENT NOTE (rated unhelpful):
 {note_text}
 
@@ -6635,7 +6731,10 @@ def fetch_and_process_community_notes(user_id=None, max_results=5, test_mode=Tru
                 log_to_file(f"SAVED CONTEXT: Conversation {conv_id} saved to ancestor_chains.json")
             
             context['mention'] = post
-            
+            context['community_note'] = True  # fact_check adds note-style satire-account guidance
+            if satire_handle(post.author_id):
+                log_to_file(f"SATIRE ACCOUNT: @{satire_handle(post.author_id)} - asking for a note in kind")
+
             # Build context instructions with suggested URLs if available
             suggested_urls_text = ""
             if suggested_urls:
@@ -6681,8 +6780,8 @@ def fetch_and_process_community_notes(user_id=None, max_results=5, test_mode=Tru
                             post_text_snippet = f"\n       Original post: \"{truncated_post}\""
                         examples_text += f"\n    {i}. Note: \"{ex['note']}\"{post_text_snippet}"
             
-            if score_dist['count'] > 0:
-                score_guidance = f"\n- CRITICAL NEUTRALITY REQUIREMENT: Your recent notes scored {score_dist['high_pct']:.1f}% High, {score_dist['medium_pct']:.1f}% Medium, {score_dist['low_pct']:.1f}% Low on Twitter's ClaimOpinion scale (higher scores = more neutral/fact-based). Twitter REQUIRES at least 30% High scores and no more than 30% Low scores. "
+            if score_dist['count'] > 0 and not satire_handle(post.author_id):  # satire notes skip the neutrality push
+                score_guidance =f"\n- CRITICAL NEUTRALITY REQUIREMENT: Your recent notes scored {score_dist['high_pct']:.1f}% High, {score_dist['medium_pct']:.1f}% Medium, {score_dist['low_pct']:.1f}% Low on Twitter's ClaimOpinion scale (higher scores = more neutral/fact-based). Twitter REQUIRES at least 30% High scores and no more than 30% Low scores. "
                 if score_dist['high_pct'] < 32:
                     score_guidance += f"You are currently BELOW the 30% High threshold. You MUST write extremely neutrally"
                 elif score_dist['low_pct'] >= 25:
@@ -7110,6 +7209,10 @@ def fetch_and_process_community_notes(user_id=None, max_results=5, test_mode=Tru
                             twitter_eval_details = f"API connection failed after {max_api_retries} attempts: {str(eval_error)}"
                             log_to_file(f"TWITTER EVALUATE API EXCEPTION: {eval_error} - all retries exhausted")
             
+            if satire_handle(post.author_id):
+                # In-character notes on satire accounts score low on neutrality by design: never reject them for it.
+                twitter_eval_valid = True
+                twitter_eval_details = f"{twitter_eval_details} (score check skipped: satire account @{satire_handle(post.author_id)})"
             validation_results.append(("TwitterEvaluate", twitter_eval_valid, twitter_eval_details))
             
             # 4. Harassment/Abuse (98%+ must pass) - COMMENTED OUT (TOO TWITCHY)
@@ -7597,6 +7700,10 @@ def fetch_and_process_community_notes(user_id=None, max_results=5, test_mode=Tru
                                         twitter_eval_valid = False
                                         twitter_eval_details = f"API connection failed after {max_api_retries} attempts: {str(eval_error)}"
                         
+                        if satire_handle(post.author_id):
+                            # In-character notes on satire accounts score low on neutrality by design: never reject them for it.
+                            twitter_eval_valid = True
+                            twitter_eval_details = f"{twitter_eval_details} (score check skipped: satire account @{satire_handle(post.author_id)})"
                         validation_results.append(("TwitterEvaluate", twitter_eval_valid, twitter_eval_details))
                         
                         # harassment_valid, harassment_details = validate_harassment_abuse(clean_note_text)
