@@ -5359,7 +5359,7 @@ backoff_multiplier = 1
 COMMUNITY_NOTES_LAST_CHECK_FILE = f'cn_last_check_{username}.txt'
 COMMUNITY_NOTES_WRITTEN_FILE = f'cn_written_{username}.json'
 
-def tweet_community_notes_summary(notes_written, posts_not_needing_notes, posts_skipped, posts_failed, log_filename, cn_on_reflection=False, post_interval=None, cn_max_results=None, rating_status_counts=None, wl_metrics=None):
+def tweet_community_notes_summary(notes_written, posts_not_needing_notes, posts_skipped, posts_failed, log_filename, cn_on_reflection=False, post_interval=None, cn_max_results=None, rating_status_counts=None, wl_metrics=None, posts_found=None, stopped_at_limit=False, cn_smart_reflection=False):
     """
     Tweet a summary of the Community Notes run completion.
     
@@ -5374,6 +5374,9 @@ def tweet_community_notes_summary(notes_written, posts_not_needing_notes, posts_
         cn_max_results: Number of CN posts processed per cycle (if cn_on_reflection=True)
         rating_status_counts: Dict of Twitter's rating status counts from verification (production mode)
         wl_metrics: Writing limit metrics dict from calculate_writing_limit()
+        posts_found: Number of eligible posts X returned for this run
+        stopped_at_limit: True if the run stopped because the daily writing limit was reached
+        cn_smart_reflection: True if CN checks run on their own timer (see CN_CHECK_INTERVAL_MINUTES)
     """
     try:
         total_processed = notes_written + posts_not_needing_notes + posts_skipped + posts_failed
@@ -5381,7 +5384,8 @@ def tweet_community_notes_summary(notes_written, posts_not_needing_notes, posts_
         summary_lines = [
             "📋 Community Notes Run Complete",
             "",
-            f"Processed: {total_processed} posts",
+            (f"Posts checked: {total_processed} of {posts_found} eligible" if posts_found is not None
+             else f"Processed: {total_processed} posts"),
             f"✅ Notes submitted: {notes_written}",
             f"⏭️  No note needed: {posts_not_needing_notes}",
         ]
@@ -5391,9 +5395,14 @@ def tweet_community_notes_summary(notes_written, posts_not_needing_notes, posts_
             summary_lines.append(f"🔄 Already processed: {posts_skipped}")
         if posts_failed > 0:
             summary_lines.append(f"❌ Failed: {posts_failed}")
+        if stopped_at_limit:
+            summary_lines.append("⏸️ Stopped at the daily writing limit")
         
-        # Add cn_on_reflection info if enabled
-        if cn_on_reflection and post_interval is not None and cn_max_results is not None:
+        # Say when Community Notes checks run
+        if cn_on_reflection and cn_smart_reflection and cn_max_results is not None:
+            summary_lines.append("")
+            summary_lines.append(f"🔄 Checking up to {cn_max_results} posts every {CN_CHECK_INTERVAL_MINUTES} min, or when a daily-limit slot frees up")
+        elif cn_on_reflection and post_interval is not None and cn_max_results is not None:
             summary_lines.append("")
             summary_lines.append(f"🔄 Processing {cn_max_results} community notes for every {post_interval} replies")
         
@@ -6548,6 +6557,7 @@ def fetch_and_process_community_notes(user_id=None, max_results=5, test_mode=Tru
     posts_ai_note_limit = 0  # posts X refused because they already have the maximum number of AI notes
     posts_not_needing_notes = 0
     posts_failed_generation = 0
+    stopped_at_limit = False  # True when the run stopped because the daily writing limit was reached (not a failure)
     posts = resp.get('data', [])
     includes = resp.get('includes', {})
     for tweet in list(posts) + list(includes.get('tweets', []) or []):
@@ -6713,7 +6723,7 @@ def fetch_and_process_community_notes(user_id=None, max_results=5, test_mode=Tru
             if notes_last_24h >= current_limit:
                 log_to_file(f"WRITING LIMIT REACHED: Stopping CN processing before expensive analysis (limit applies to 24-hour rolling window)")
                 print(f"[Community Notes] Daily writing limit reached ({current_limit}). Stopping processing.")
-                posts_failed_generation += 1
+                stopped_at_limit = True
                 break  # Exit the main processing loop immediately
         
         # Extract suggested source links from post data (provided by Twitter Community Notes)
@@ -7935,7 +7945,7 @@ def fetch_and_process_community_notes(user_id=None, max_results=5, test_mode=Tru
                 if notes_last_24h >= current_limit:
                     log_to_file(f"WRITING LIMIT REACHED: Skipping submission and stopping CN processing (limit applies to 24-hour rolling window)")
                     print(f"[Community Notes] Daily writing limit reached ({current_limit}). Stopping processing.")
-                    posts_failed_generation += 1
+                    stopped_at_limit = True
                     break  # Exit the main processing loop
             
             # Prepare note submission using Twitter API v2
@@ -8155,6 +8165,7 @@ def fetch_and_process_community_notes(user_id=None, max_results=5, test_mode=Tru
     log_to_file(f"  - Posts skipped (already processed): {posts_skipped_already_written}")
     log_to_file(f"  - Posts skipped (already at X's limit of AI notes): {posts_ai_note_limit}")
     log_to_file(f"  - Failed generations: {posts_failed_generation}")
+    log_to_file(f"  - Stopped at daily writing limit: {'yes' if stopped_at_limit else 'no'}")
     log_to_file("=" * 80 + "\n")
     
     # Generate end-of-run verification report (production mode only)
@@ -8324,6 +8335,7 @@ def fetch_and_process_community_notes(user_id=None, max_results=5, test_mode=Tru
     print(f"  - Posts skipped (already processed): {posts_skipped_already_written}")
     print(f"  - Posts skipped (already at X's limit of AI notes): {posts_ai_note_limit}")
     print(f"  - Failed generations: {posts_failed_generation}")
+    print(f"  - Stopped at daily writing limit: {'yes' if stopped_at_limit else 'no'}")
     print(f"[Community Notes] Full log saved to {log_filename}")
     
     # Tweet summary when in production mode (test_mode=False)
@@ -8347,7 +8359,10 @@ def fetch_and_process_community_notes(user_id=None, max_results=5, test_mode=Tru
                 post_interval=args.post_interval,
                 cn_max_results=args.cn_max_results,
                 rating_status_counts=rating_status_counts,
-                wl_metrics=wl_metrics_for_tweet
+                wl_metrics=wl_metrics_for_tweet,
+                posts_found=len(posts),
+                stopped_at_limit=stopped_at_limit,
+                cn_smart_reflection=getattr(args, 'cn_smart_reflection', False)
             )
         except Exception as tweet_error:
             print(f"[Community Notes] Warning: Could not post summary tweet: {tweet_error}")
