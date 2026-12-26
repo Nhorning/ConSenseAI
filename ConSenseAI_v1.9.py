@@ -2329,21 +2329,27 @@ def satire_account_instructions(context, mode):
             f"For the source, cite a relevant post by @{handle} or its profile, https://x.com/{handle} - these links are allowed even though x.com is on the blocked-sites list. "
             f"Exception: if the post is a screenshot or repost presenting @{handle}'s joke as real, write a plain note instead saying it comes from @{handle}, a well-known parody account."
         )
-    if handle and mode == 'reply':
-        return (
-            f"\n- SATIRE ACCOUNT: You are replying to @{handle}, a known satire/parody account whose posts are deadpan jokes written in character. "
-            "Do not fact-check it literally or treat it as sincere, and do not explain the joke. Reply in kind with brief, good-natured satire that plays along with the bit. "
-            "If there is a real fact worth getting right, work it into the joke. Keep the humor aimed at the bit, not at real people or political views."
-        )
     if mode == 'reply':
-        for entry in context.get('ancestor_chain', []) or []:
-            tweet = entry.get('tweet') if isinstance(entry, dict) else None
-            ancestor_handle = satire_handle(get_attr(tweet, 'author_id', ''))
-            if ancestor_handle:
-                return (
-                    f"\n- SATIRE ACCOUNT: A post in this thread is from @{ancestor_handle}, a known satire/parody account. "
-                    "If you are asked about that post, say it is satire from a parody account rather than fact-checking it as sincere; you may play along lightly."
-                )
+        # Play along in character whenever the account is in the thread: its own mention, or
+        # any post above it (people usually tag the bot under one of the account's posts).
+        if not account:
+            for entry in context.get('ancestor_chain', []) or []:
+                tweet = entry.get('tweet') if isinstance(entry, dict) else None
+                account = SATIRE_ACCOUNTS.get(str(get_attr(tweet, 'author_id', '') or ''))
+                if account:
+                    break
+        if account:
+            handle = account['handle']
+            return (
+                f"\n- SATIRE ACCOUNT: This thread includes a post by @{handle}, a well-known satire/parody account whose posts are deadpan jokes written in character. "
+                f"Play along in character: reply with brief, deadpan, good-natured satire that backs the persona's joke as if you earnestly believe it. "
+                f"The persona's running jokes, to use where they fit: {account['bits']} "
+                "Do not fact-check the joke, correct its history or numbers, explain it, or say it is satire. "
+                "Exception: if the person who tagged you asks a sincere question (for example whether the post is true), answer it honestly in one short sentence, then you may keep the bit going. "
+                "If the joke is an insult aimed at a real person (their ethnicity, nationality, looks or the like), do not play along: reply briefly and politely without the bit. "
+                "Keep the humor aimed at the persona, never at real people's families, private lives or political views, and state nothing false about a real person as fact. "
+                "Final pass: keep the in-character reply; do not add other models' literal corrections and do not name the models."
+            )
     return ''
 
 _OPENAI_CITATION_IN_PARENS = re.compile(r'\s*\(\s*\[[^\]]*\]\((https?://[^)\s]+)\)\s*\)')
